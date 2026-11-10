@@ -61,7 +61,7 @@ _PREFER_FULL_MASK = {"bed", "sofa", "couch", "sectional", "daybed",
 # ---- domain configs --------------------------------------------------------
 _WALL_TYPES = ["window", "door", "curtain", "painting", "mirror", "clock",
                "wall lamp", "shelf", "tv", "radiator", "air conditioner"]
-_FURN_TYPES = ["bed", "sofa", "chair", "armchair", "stool", "coffee table",
+_FURN_TYPES = ["bed", "sofa", "chair", "armchair", "ottoman", "stool", "coffee table",
                "side table", "end table",
                "dining table", "desk", "bookcase", "cabinet", "nightstand",
                "fireplace", "floor lamp", "plant", "carpet", "rug"]
