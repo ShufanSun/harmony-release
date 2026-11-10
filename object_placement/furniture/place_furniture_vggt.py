@@ -176,6 +176,103 @@ def _ray_floor_intersect(
     return cam_pos + t * ray_dir
 
 
+def _local_half_xz(p: dict, w=None, d=None) -> tuple[float, float]:
+    """Raw mesh-X / mesh-Z half-extents of placement `p`.
+
+    size_m width/depth are SEMANTIC (across / along the front), so when the
+    front lies on mesh X the width is on mesh Z. Combining width with R[.][0]
+    (as several clamps did) put a front-on-X sofa 1.07 m off its wall in
+    living_room_01.  Pass w/d to override the size_m values."""
+    sm = p.get("size_m", {}) or {}
+    w = float(sm.get("width_m", 0.5) if w is None else w)
+    d = float(sm.get("depth_m", 0.5) if d is None else d)
+    f = p.get("_local_front", [0, 0, -1])
+    if abs(float(f[0])) > abs(float(f[2])):
+        return d / 2.0, w / 2.0
+    return w / 2.0, d / 2.0
+
+
+_SEAT_TYPES = ("sofa", "couch", "loveseat", "sectional", "bench", "banquette")
+
+# Seating has a semantic front (the side you sit on) that the VLM can see; the
+# outline-based orientation rules treat it differently from tables.
+_SEATING_ORIENT_TYPES = ("chair", "armchair", "office_chair", "stool", "sofa", "couch",
+                         "loveseat", "sectional", "bench", "ottoman", "lounge_chair")
+# Free-standing pieces that are NOT handled by the centre-table outline rule.
+_CENTRE_ORIENT_EXCLUDE = ("chair", "armchair", "office_chair", "stool", "sofa",
+                          "couch", "loveseat", "sectional", "bench", "bed")
+# A ±90° turn must beat 0° on mask-outline IoU by this margin to be accepted.
+_ORIENT_IOU_MARGIN = 0.03
+# Along-wall / off-wall footprint aspect above which a quarter turn would
+# stand a wall piece perpendicular to its wall.
+_WALL_PARALLEL_ASPECT = 1.5
+
+
+def _yaw_then(R_base, deg: float) -> np.ndarray:
+    """R_base followed by a world-Y turn of `deg` degrees."""
+    r = np.radians(float(deg)); c, s = np.cos(r), np.sin(r)
+    return np.array([[c, 0.0, s], [0.0, 1.0, 0.0], [-s, 0.0, c]]) @ np.asarray(R_base, float)
+
+
+def _apply_wall_relabel(p: dict, idx, obj_type: str, info: dict, room_w: float) -> None:
+    """Re-derive p's wall_affinity from its photo-fit position when
+    _align_and_scale_to_mask rejected the labelled wall (info["wall_reject"])."""
+    rej = info.get("wall_reject")
+    if rej is None:
+        return
+    rx, rz = rej["pos"]
+    cands = {"left": rx, "right": room_w - rx, "back": rz}
+    nearest = min(cands, key=cands.get)
+    new_wa = nearest if cands[nearest] < 0.6 else "centre"
+    print(f"  [wall_relabel] idx={idx} ({obj_type}): wall_affinity "
+          f"{rej['old']} → {new_wa} (photo fit at ({rx:.2f},{rz:.2f}))")
+    p["wall_affinity"] = new_wa
+    p["_wall_relabelled"] = True
+
+
+def _world_ext_xz(p: dict, R=None) -> tuple[float, float]:
+    """World X / Z half-extents of p's footprint under rotation R."""
+    hx, hz = _local_half_xz(p)
+    R = np.asarray(p.get("rotation_3x3") if R is None else R, float)
+    return (abs(R[0, 0]) * hx + abs(R[0, 2]) * hz,
+            abs(R[2, 0]) * hx + abs(R[2, 2]) * hz)
+
+
+def _banquette_long_axis_pick(p: dict, others: list, rot_fn):
+    """When the outline cannot tell a table's 0°/90° apart, and the table is
+    pulled up to a sofa/bench (gap <= 0.8 m), pick the turn whose long side
+    runs parallel to that seat — the usual banquette layout (living_room_01:
+    table long side along the sofa, chairs opposite).  Returns (deg, type)."""
+    try:
+        tx, tz = float(p["position_m"][0]), float(p["position_m"][2])
+    except Exception:
+        return None
+    best = None
+    for o in others or []:
+        t = str(o.get("type", "")).lower()
+        if o is p or not any(k in t for k in _SEAT_TYPES) or "rotation_3x3" not in o:
+            continue
+        try:
+            ox, oz = float(o["position_m"][0]), float(o["position_m"][2])
+            sx, sz = _world_ext_xz(o)
+        except Exception:
+            continue
+        # gap between the table centre region and the seat's footprint
+        gx = max(0.0, abs(tx - ox) - sx); gz = max(0.0, abs(tz - oz) - sz)
+        g = (gx * gx + gz * gz) ** 0.5
+        if g > 1.2 or (best is not None and g >= best[0]):
+            continue
+        best = (g, t, sx >= sz)
+    if best is None:
+        return None
+    seat_long_x = best[2]
+    for deg in (0, 90):
+        ex, ez = _world_ext_xz(p, rot_fn(deg))
+        if (ex >= ez) == seat_long_x:
+            return deg, best[1]
+    return None
+
+
 def _rotation_y(angle_rad: float) -> np.ndarray:
     """3×3 rotation matrix around world Y axis."""
     c, s = float(np.cos(angle_rad)), float(np.sin(angle_rad))
@@ -235,7 +332,15 @@ def _enforce_seating_front_into_room(placements: list[dict]) -> None:
         sm = p.get("size_m", {}) or {}
         wm = float(sm.get("width_m", 0.0)); dm = float(sm.get("depth_m", 0.0))
         if wm > 0 and dm > 0:
-            long_local = np.array([1.0, 0.0, 0.0]) if wm >= dm else np.array([0.0, 0.0, 1.0])
+            # width_m/depth_m are SEMANTIC (across / along the front), not mesh
+            # X/Z: depth runs along _local_front, width perpendicular to it.
+            # Assuming width = mesh-X turned living_room_01's sofa (front = +X)
+            # 90° off a correctly placed left wall.
+            _lf = np.array(p.get("_local_front", [0.0, 0.0, 1.0]), dtype=np.float64)
+            _lf[1] = 0.0
+            _lf = _lf / (np.linalg.norm(_lf) or 1.0)
+            _wax = np.array([_lf[2], 0.0, -_lf[0]])   # across-front axis (local)
+            long_local = _wax if wm >= dm else _lf
             long_w = R @ long_local
             long_h = np.array([long_w[0], long_w[2]])
             n = np.linalg.norm(long_h)
@@ -2339,9 +2444,18 @@ def compute_floor_placement(
     # local_front onto the into-room normal whichever axis it names.  A blind
     # 90° on R would swing the front along the wall instead — that is why the
     # old wall_align correction was neutered rather than fixed.
+    # Centre objects (dining/coffee tables) have no wall silhouette, but the
+    # perspective estimate still gives a W:D target, and a frozen aspect is just
+    # as unrepairable there: living_room_01's dining table was meshed long
+    # front-to-back (w:d 0.68 vs target 1.53) and ended 1.28 × 1.88 m.
     if (os.environ.get("SCENEWEAVE_AXIS_SWAP", "1") == "1"
-            and _silhouette_w_m is not None
-            and wall_affinity in ("back", "left", "right")
+            and (_silhouette_w_m is not None
+                 or (wall_affinity == "centre"
+                     # seating has a SEMANTIC front (VLM sees the seat); a
+                     # near-square chair's frame-clipped bbox must not
+                     # override it (living_room_01 chair idx=1 turned 90°)
+                     and obj_type.lower().replace("-", "_") not in _SEATING_ORIENT_TYPES))
+            and wall_affinity in ("back", "left", "right", "centre")
             and est_d > 1e-6 and gw > 1e-6 and gd > 1e-6):
         _mesh_ar   = gw / gd
         _target_ar = est_w / est_d
@@ -2472,6 +2586,7 @@ def compute_floor_placement(
     # to its front direction) is parallel to the wall after rotation.
     # Using the width axis instead of the longest raw mesh axis avoids
     # breaking the front direction when the mesh's depth exceeds its width.
+    _wall_par_aspect = 0.0     # along-wall / off-wall; set when parallel
     if wall_affinity in ("back", "left", "right"):
         # Honest footprint test: measure the object's ACTUAL world-space XZ
         # extents after R and compare them against the wall direction.
@@ -2501,6 +2616,7 @@ def compute_floor_placement(
                   f"off-wall={_perp_ext:.2f} (ratio {_fp_ratio:.2f}) — "
                   f"axis_swap did not fire, or the mesh is genuinely deep")
         else:
+            _wall_par_aspect = _par_ext / max(_perp_ext, 1e-6)
             print(f"  [wall_align] footprint parallel to {wall_affinity} wall "
                   f"\u2713 (along-wall={_par_ext:.2f} off-wall={_perp_ext:.2f})")
 
@@ -2626,6 +2742,18 @@ def compute_floor_placement(
                 print(f"  [vlm_rot] dropping {_snapped:+.0f}° for {obj_type} — "
                       f"deterministic wall-affinity rotation is authoritative "
                       f"({_drop_reason}) [SCENEWEAVE_WALL_DETERMINISTIC_ROT=1]")
+                extra_deg = 0.0
+            elif (abs(_snapped) % 180 == 90 and wall_affinity in ("back", "left", "right")
+                  and _wall_par_aspect >= _WALL_PARALLEL_ASPECT):
+                # The footprint already lies along its wall with a clearly long
+                # side; a ±90° turn would stand it perpendicular to the wall
+                # (living_room_01 run 7: the VLM said 'face front, not right'
+                # for a left-wall sofa and stuck it 1 m into the room).
+                # office8's case (footprint perpendicular) is unaffected.
+                print(f"  [vlm_rot] dropped {_snapped:+.0f}° for {obj_type} — footprint "
+                      f"already parallel to the {wall_affinity} wall (long/short "
+                      f"{_wall_par_aspect:.2f}); a quarter turn would put "
+                      f"it perpendicular")
                 extra_deg = 0.0
             elif abs(_snapped) < 1:
                 print(f"  [vlm_rot] dropped {extra_deg:+.0f}° — {_drop_reason}, "
@@ -4145,6 +4273,67 @@ Respond with ONLY a JSON object, no markdown:
     except Exception as e:
         print(f"  [vlm_orient] VLM call failed: {e}")
 
+    # A ±90° turn on a free-standing, non-seating rectangle (dining/coffee
+    # table) swaps which side runs across the view — it contradicts the
+    # converged W×D the size loop and [axis_swap] just established, and the
+    # follow-up mask_align then rescales to fit the wrong footprint.
+    # living_room_01: table fit to dw=3px, then 'best=B → 90°' (notes: "no
+    # strong distinct front") and mask_align grew it 1.6× to 1.81×1.23 m.
+    _sm_o = p.get("size_m") or {}
+    _w_o = float(_sm_o.get("width_m", 0) or 0); _d_o = float(_sm_o.get("depth_m", 0) or 0)
+    _t_o = str(p.get("type", "")).lower().replace("-", "_")
+    if (p.get("wall_affinity", "centre") == "centre"
+            and _t_o not in _CENTRE_ORIENT_EXCLUDE
+            and _w_o > 0 and _d_o > 0
+            and max(_w_o / _d_o, _d_o / _w_o) >= 1.25
+            and "rotation_3x3" in p):
+        # At an oblique view the bbox fit and the VLM both confuse a table's
+        # long axis (living_room_01: the table runs PARALLEL to the sofa; the
+        # VLM said 90° in one run, 0° in the next).  Decide with the mask.
+        def _rot_deg(_dg):
+            return _yaw_then(R_base, _dg)
+        _iou0 = _silhouette_hull_iou(p, entry, output_dir, _rot_deg(0))
+        _iou90 = _silhouette_hull_iou(p, entry, output_dir, _rot_deg(90))
+        if _iou0 is not None and _iou90 is not None:
+            _pick = 90 if _iou90 > _iou0 + _ORIENT_IOU_MARGIN else 0
+            if abs(_iou90 - _iou0) <= _ORIENT_IOU_MARGIN:
+                _bq = _banquette_long_axis_pick(p, existing_placements, _rot_deg)
+                if _bq is not None:
+                    print(f"  [orient_sil] outline tie → banquette rule: long side "
+                          f"parallel to adjacent {_bq[1]} → {_bq[0]}°")
+                    _pick = _bq[0]
+                    if _pick == 90:
+                        p["_banquette_turn"] = True
+            print(f"  [orient_sil] centre {_t_o}: mask-outline IoU 0°={_iou0:.3f} "
+                  f"90°={_iou90:.3f} → {_pick}° (VLM said {best_deg}°)")
+            if _pick == 90:
+                best_deg = 270 if int(best_deg) % 360 == 270 else 90
+            else:
+                best_deg = 180 if int(best_deg) % 360 == 180 else 0
+        elif int(best_deg) % 180 == 90:
+            print(f"  [vlm_orient] rejecting {best_deg}° for centre {_t_o} — no mask "
+                  f"to confirm a swap of the {_w_o:.2f}×{_d_o:.2f}m footprint")
+            best_deg = 0
+
+    # Seating: a ±90° VLM turn must also fit the photo outline better.
+    # office8: front_detect and vlm_refine both had the woven chair facing
+    # the camera, vlm_orient read the oblique view as a side view and turned
+    # it 90° — the mask fit went from dw=20px to dw=198px.
+    if (int(best_deg) % 180 == 90 and "rotation_3x3" in p
+            and _t_o in _SEATING_ORIENT_TYPES):
+        try:
+            _s0 = _silhouette_hull_iou(p, entry, output_dir, _yaw_then(R_base, 0))
+            _sb = _silhouette_hull_iou(p, entry, output_dir, _yaw_then(R_base, best_deg))
+        except Exception as _e:
+            _s0 = _sb = None
+            print(f"  [orient_sil] seating check failed: {_e}")
+        if _s0 is not None and _sb is not None:
+            _keep = _sb > _s0 + _ORIENT_IOU_MARGIN
+            print(f"  [orient_sil] seating {_t_o}: mask-outline IoU 0°={_s0:.3f} "
+                  f"{best_deg}°={_sb:.3f} → {'keep' if _keep else 'reject'} VLM turn")
+            if not _keep:
+                best_deg = 0
+
     # Apply the chosen rotation
     if best_deg != 0 and "rotation_3x3" in p:
         rad = np.radians(float(best_deg))
@@ -5283,6 +5472,69 @@ def _mask_fill_ratio(out_root, seg_entry: dict) -> float:
     except Exception:
         return 1.0
 
+def _silhouette_hull_iou(p, entry, out_root, R_cand):
+    """IoU between the convex hull of the mesh projected at rotation R_cand and
+    the convex hull of the object's SAM mask, after normalising the projected
+    hull into the mask's bbox (so it compares SHAPE — which way the footprint
+    slants — not the current position/scale fit).  The projected hull is
+    clipped to the frame first, so a bottom-clipped mask stays comparable.
+    None when the mask or fit data is unavailable."""
+    try:
+        from PIL import Image as _Img, ImageDraw as _Draw
+        from scipy.spatial import ConvexHull as _Hull
+        mfd = p.get("_mask_fit_data")
+        mf = (entry or {}).get("mask_file")
+        if mfd is None or not mf:
+            return None
+        mp = Path(out_root) / "furniture" / "segmented" / mf
+        if not mp.exists():
+            return None
+        M = np.array(_Img.open(mp).convert("L")) > 127
+        H, W = M.shape
+        ys, xs = np.nonzero(M)
+        if len(xs) < 200:
+            return None
+        v = np.asarray(mfd["mesh_verts"], float)
+        lo = np.asarray(mfd["mesh_bounds"][0], float)
+        hi = np.asarray(mfd["mesh_bounds"][1], float)
+        pts = v - np.array([(lo[0] + hi[0]) / 2.0, lo[1], (lo[2] + hi[2]) / 2.0])
+        if len(pts) > 3000:
+            pts = pts[np.linspace(0, len(pts) - 1, 3000, dtype=int)]
+        pts = (pts * np.asarray(p["scale"], float)) @ np.asarray(R_cand, float).T
+        pts[:, 1] -= pts[:, 1].min()
+        pts = pts + np.asarray(p["position_m"], float)[None, :]
+        uv = []
+        for pt in pts:
+            px, py, zc = _project_vertex(pt, mfd["cam_pos"], mfd["right_v"], mfd["up_c_v"],
+                                         mfd["fwd_v"], mfd["fx"], mfd["cx"], mfd["cy"])
+            if zc > NEAR_CLIP:
+                uv.append((px, py))
+        uv = np.asarray(uv, float)
+        if len(uv) < 10:
+            return None
+
+        def _hull_raster(P):
+            h = _Hull(P)
+            im = _Img.new("L", (W, H), 0)
+            _Draw.Draw(im).polygon([(float(P[k][0]), float(P[k][1])) for k in h.vertices], fill=1)
+            return np.array(im) > 0
+        B = _hull_raster(np.c_[xs, ys][:: max(1, len(xs) // 20000)].astype(float))
+        mx0, mx1, my0, my1 = int(xs.min()), int(xs.max()), int(ys.min()), int(ys.max())
+        A_full = _hull_raster(uv)                       # clipped to the frame
+        ay, ax = np.nonzero(A_full)
+        if len(ax) < 50:
+            return None
+        crop = _Img.fromarray((A_full[ay.min():ay.max() + 1, ax.min():ax.max() + 1] * 255).astype(np.uint8))
+        crop = crop.resize((mx1 - mx0 + 1, my1 - my0 + 1), _Img.NEAREST)
+        A = np.zeros((H, W), bool)
+        A[my0:my1 + 1, mx0:mx1 + 1] = np.array(crop) > 127
+        inter = float((A & B).sum()); uni = float((A | B).sum())
+        return inter / max(uni, 1.0)
+    except Exception as _e:
+        print(f"  [orient_sil] skipped ({_e})")
+        return None
+
+
 def _align_and_scale_to_mask(
     mesh_verts: np.ndarray,
     mesh_bounds: np.ndarray,
@@ -5307,6 +5559,8 @@ def _align_and_scale_to_mask(
     vlm_size_locked: bool = False,
     mask_fill: float = 1.0,
     local_front: np.ndarray | None = None,
+    scale_lock: bool = False,
+    info: dict | None = None,
 ) -> tuple[np.ndarray, np.ndarray, float, float, float]:
     """Soft sanity check: nudge world position and scale if they're grossly
     off from the segmentation mask bbox.
@@ -5747,7 +6001,10 @@ def _align_and_scale_to_mask(
             _rel_corr = float(np.clip(_rel_ratio, 0.75, 1.25))
             if abs(_rel_corr - 1.0) > 0.02:
                 _cum = (float(scale_out[0]) * _rel_corr) / _initial_scale
-                if 0.4 <= _cum <= 1.6:
+                if scale_lock and not (0.9 <= _cum <= 1.1):
+                    print(f"  [mask_align] pass {_pass}: partial scale ×{_rel_corr:.3f} "
+                          f"blocked — banquette-turned table keeps its size (cum {_cum:.2f}×)")
+                elif 0.4 <= _cum <= 1.6:
                     scale_out = scale_out.copy() * _rel_corr
                     print(f"  [mask_align] pass {_pass}: partial uniform scale "
                           f"×{_rel_corr:.3f} (reliable "
@@ -5957,6 +6214,25 @@ def _align_and_scale_to_mask(
     # coordinate (distance from wall) must be recalculated.  Use the
     # true mesh bounds (_lx/_lz) rotated into world space — same source of
     # truth as the render/wall_snap step, avoiding drift from vertex subsampling.
+    # Photo-vs-label guard: when the mask fit is good (small pixel error)
+    # but the labelled wall is far (>1 m) from the fitted position, the
+    # wall label is what's wrong (living_room_01: bookcase labelled "back"
+    # but fitted 2.5 m away on the left wall; chair labelled "right" but
+    # fitted 3.2 m from it beside the table).  Keep the photo position and
+    # tell the caller (info["wall_reject"]), which re-derives the affinity
+    # from the fitted spot.
+    if wall_affinity in ("back", "left", "right") and len(_fpxs) >= 2:
+        _fit_dx = abs(_fcx - target_cx_px)
+        _fit_ok = _fit_dx <= max(60.0, 0.35 * target_w_px)
+        _cur_gap = {"back": float(pos_out[2]), "left": float(pos_out[0]),
+                    "right": float(room_w - pos_out[0])}[wall_affinity]
+        if _fit_ok and _cur_gap > 1.0:
+            if info is not None:
+                info["wall_reject"] = {"old": wall_affinity, "gap": _cur_gap,
+                                       "pos": [float(pos_out[0]), float(pos_out[2])]}
+            print(f"  [mask_align] wall re-flush REJECTED: labelled '{wall_affinity}' wall is "
+                  f"{_cur_gap:.2f} m from the photo fit (dx={_fit_dx:.0f}px) — keeping photo position")
+            wall_affinity = "centre"
     if wall_affinity in ("back", "left", "right"):
         _local_hx = _lx / 2.0
         _local_hz = _lz / 2.0
@@ -8857,8 +9133,7 @@ def run(output_dir: str | Path, n_objects: int = 0, carpet_only: bool = False,
                 _ic_wa = p.get("wall_affinity", "centre")
                 _ic_sm = p.get("size_m", {})
                 _ic_R = np.array(p.get("rotation_3x3", np.eye(3).tolist()), dtype=np.float64)
-                _ic_hx_l = _ic_sm.get("width_m", 0.5) / 2.0
-                _ic_hz_l = _ic_sm.get("depth_m", 0.5) / 2.0
+                _ic_hx_l, _ic_hz_l = _local_half_xz(p)
                 _ic_hx = abs(float(_ic_R[0][0])) * _ic_hx_l + abs(float(_ic_R[0][2])) * _ic_hz_l
                 _ic_hz = abs(float(_ic_R[2][0])) * _ic_hx_l + abs(float(_ic_R[2][2])) * _ic_hz_l
                 # (_ic_hx/_ic_hz still used for room-boundary check below)
@@ -9063,18 +9338,36 @@ def run(output_dir: str | Path, n_objects: int = 0, carpet_only: bool = False,
                     elif _tgt_wa == "left":
                         offset_dir = np.array([1, 0, 0], dtype=np.float64)
                     else:
-                        # Centre desk: fall back to chair-to-desk direction
+                        # Centre table: the chair sits on the edge NEAREST its own
+                        # photo position (normalised by the table's world half-
+                        # extents).  The old chair→table direction put it on the
+                        # OPPOSITE side (living_room_01: chair at x=1.92 moved to
+                        # x=0.21, inside the sofa).
                         tgt_xz = np.array([target["position_m"][0], target["position_m"][2]])
                         obj_xz = np.array([p["position_m"][0], p["position_m"][2]])
-                        dx = tgt_xz[0] - obj_xz[0]
-                        dz = tgt_xz[1] - obj_xz[1]
-                        dist = np.sqrt(dx*dx + dz*dz)
-                        if dist > 0.01:
-                            offset_dir = np.array([dx/dist, 0, dz/dist], dtype=np.float64)
+                        _tR = np.asarray(target.get("rotation_3x3", np.eye(3).tolist()), float)
+                        _tlx, _tlz = _local_half_xz(target)
+                        _thx = abs(_tR[0][0]) * _tlx + abs(_tR[0][2]) * _tlz
+                        _thz = abs(_tR[2][0]) * _tlx + abs(_tR[2][2]) * _tlz
+                        _rx = (obj_xz[0] - tgt_xz[0]) / max(_thx, 1e-3)
+                        _rz = (obj_xz[1] - tgt_xz[1]) / max(_thz, 1e-3)
+                        if abs(_rx) >= abs(_rz):
+                            offset_dir = np.array([1.0 if _rx >= 0 else -1.0, 0, 0])
+                            tgt_depth, _along_half, _along_ax = _thx, _thz, 2
                         else:
-                            offset_dir = np.array([0, 0, 1], dtype=np.float64)
+                            offset_dir = np.array([0, 0, 1.0 if _rz >= 0 else -1.0])
+                            tgt_depth, _along_half, _along_ax = _thz, _thx, 0
+                        offset_dist = tgt_depth + obj_depth + 0.10
+                    p["_photo_xz"] = [float(p["position_m"][0]), float(p["position_m"][2])]
+                    _old_along = None
+                    if _tgt_wa not in ("back", "left", "right"):
+                        _old_along = float(p["position_m"][_along_ax])
                     p["position_m"][0] = target["position_m"][0] + float(offset_dir[0]) * offset_dist
                     p["position_m"][2] = target["position_m"][2] + float(offset_dir[2]) * offset_dist
+                    if _old_along is not None:
+                        _c_al = float(target["position_m"][_along_ax])
+                        p["position_m"][_along_ax] = float(min(max(_old_along, _c_al - _along_half),
+                                                               _c_al + _along_half))
                     print(f"  [facing] tuck-under {_target_type} wall_aff={_tgt_wa} "
                           f"→ offset_dir={offset_dir.tolist()}")
                 else:
@@ -9128,6 +9421,7 @@ def run(output_dir: str | Path, n_objects: int = 0, carpet_only: bool = False,
                 _ma_pos_in = (np.array(_pre_facing_pos, dtype=np.float64)
                               if _facing_locked else
                               np.array(p["position_m"], dtype=np.float64))
+                _ma_info = {}
                 _pos_arr, _sc_arr, _ew, _eh, _ed, _ma_err_px = _align_and_scale_to_mask(
                     mfd["mesh_verts"], mfd["mesh_bounds"],
                     np.array(p["scale"], dtype=np.float64),
@@ -9147,9 +9441,12 @@ def run(output_dir: str | Path, n_objects: int = 0, carpet_only: bool = False,
                     exempt_collision_idxs=_exempt,
                     is_low_surface=p.get("type", "").lower().replace("-", "_") in _LOW_SURFACE_TYPES,
                     local_front=np.array(p.get("_local_front", [0, 0, -1]), dtype=np.float64),
+                    scale_lock=bool(p.get("_banquette_turn")),
+                    info=_ma_info,
                 )
                 if not _facing_locked:
                     p["position_m"] = _pos_arr.tolist()
+                _apply_wall_relabel(p, idx, obj_type, _ma_info, mfd["room_w"])
                 p["scale"]  = _sc_arr.tolist()
                 p["size_m"] = {"width_m": _ew, "height_m": _eh, "depth_m": _ed}
                 p["eff_h"]  = _eh
@@ -9187,6 +9484,7 @@ def run(output_dir: str | Path, n_objects: int = 0, carpet_only: bool = False,
                 _ma_pos_in = (np.array(_pre_facing_pos, dtype=np.float64)
                               if _facing_locked else
                               np.array(p["position_m"], dtype=np.float64))
+                _ma_info = {}
                 _pos_arr, _sc_arr, _ew, _eh, _ed, _ma_err_px = _align_and_scale_to_mask(
                     mfd["mesh_verts"], mfd["mesh_bounds"],
                     np.array(p["scale"], dtype=np.float64),
@@ -9206,9 +9504,12 @@ def run(output_dir: str | Path, n_objects: int = 0, carpet_only: bool = False,
                     exempt_collision_idxs=_exempt,
                     is_low_surface=p.get("type", "").lower().replace("-", "_") in _LOW_SURFACE_TYPES,
                     local_front=np.array(p.get("_local_front", [0, 0, -1]), dtype=np.float64),
+                    scale_lock=bool(p.get("_banquette_turn")),
+                    info=_ma_info,
                 )
                 if not _facing_locked:
                     p["position_m"] = _pos_arr.tolist()
+                _apply_wall_relabel(p, idx, obj_type, _ma_info, mfd["room_w"])
                 p["scale"]  = _sc_arr.tolist()
                 p["size_m"] = {"width_m": _ew, "height_m": _eh, "depth_m": _ed}
                 p["eff_h"]  = _eh
@@ -9542,10 +9843,9 @@ def run(output_dir: str | Path, n_objects: int = 0, carpet_only: bool = False,
             if _exempt and placements:
                 _ic_R   = np.array(p.get("rotation_3x3", np.eye(3).tolist()))
                 _ic_sm2 = p.get("size_m", {})
-                _ic_hx2 = (abs(float(_ic_R[0][0])) * _ic_sm2.get("width_m", 0.5) / 2.0
-                          + abs(float(_ic_R[0][2])) * _ic_sm2.get("depth_m", 0.5) / 2.0)
-                _ic_hz2 = (abs(float(_ic_R[2][0])) * _ic_sm2.get("width_m", 0.5) / 2.0
-                          + abs(float(_ic_R[2][2])) * _ic_sm2.get("depth_m", 0.5) / 2.0)
+                _ic_lx2, _ic_lz2 = _local_half_xz(p)
+                _ic_hx2 = abs(float(_ic_R[0][0])) * _ic_lx2 + abs(float(_ic_R[0][2])) * _ic_lz2
+                _ic_hz2 = abs(float(_ic_R[2][0])) * _ic_lx2 + abs(float(_ic_R[2][2])) * _ic_lz2
                 for _ep in placements:
                     if _ep is p or _ep.get("is_carpet") or _ep.get("wall_mounted"):
                         continue
@@ -9556,10 +9856,9 @@ def run(output_dir: str | Path, n_objects: int = 0, carpet_only: bool = False,
                         continue
                     _ep_sm2 = _ep.get("size_m", {})
                     _ep_R2  = np.array(_ep.get("rotation_3x3", np.eye(3).tolist()))
-                    _ep_hx2 = (abs(float(_ep_R2[0][0])) * _ep_sm2.get("width_m", 0.5) / 2.0
-                              + abs(float(_ep_R2[0][2])) * _ep_sm2.get("depth_m", 0.5) / 2.0)
-                    _ep_hz2 = (abs(float(_ep_R2[2][0])) * _ep_sm2.get("width_m", 0.5) / 2.0
-                              + abs(float(_ep_R2[2][2])) * _ep_sm2.get("depth_m", 0.5) / 2.0)
+                    _ep_lx2, _ep_lz2 = _local_half_xz(_ep)
+                    _ep_hx2 = abs(float(_ep_R2[0][0])) * _ep_lx2 + abs(float(_ep_R2[0][2])) * _ep_lz2
+                    _ep_hz2 = abs(float(_ep_R2[2][0])) * _ep_lx2 + abs(float(_ep_R2[2][2])) * _ep_lz2
                     _ov_x2 = (_ic_hx2 + _ep_hx2) - abs(p["position_m"][0] - _ep["position_m"][0])
                     _ov_z2 = (_ic_hz2 + _ep_hz2) - abs(p["position_m"][2] - _ep["position_m"][2])
                     # Slide along the axis of MINIMUM overlap (shortest separation)
@@ -10474,8 +10773,7 @@ If position looks approximately correct, set position_correct=true."""
                 continue
             try:
                 _fin_room_w, _fin_room_d = _get_room_dims(Path(p.get("glb_path", ".")), cam)
-                _local_hx = p["size_m"]["width_m"] / 2.0
-                _local_hz = p["size_m"]["depth_m"] / 2.0
+                _local_hx, _local_hz = _local_half_xz(p)
                 _R = np.array(p["rotation_3x3"], dtype=np.float64)
                 _hx = abs(float(_R[0][0])) * _local_hx + abs(float(_R[0][2])) * _local_hz
                 _hz = abs(float(_R[2][0])) * _local_hx + abs(float(_R[2][2])) * _local_hz
@@ -10981,8 +11279,7 @@ If position looks approximately correct, set position_correct=true."""
             _cr_w, _cr_d = _get_room_dims(Path(_p_clamp["glb_path"]), cam)
             _cr_R = np.array(_p_clamp.get("rotation_3x3", np.eye(3).tolist()),
                              dtype=np.float64)
-            _cr_lhx = _p_clamp["size_m"]["width_m"] / 2.0
-            _cr_lhz = _p_clamp["size_m"]["depth_m"] / 2.0
+            _cr_lhx, _cr_lhz = _local_half_xz(_p_clamp)
             _cr_hx = abs(float(_cr_R[0][0])) * _cr_lhx + abs(float(_cr_R[0][2])) * _cr_lhz
             _cr_hz = abs(float(_cr_R[2][0])) * _cr_lhx + abs(float(_cr_R[2][2])) * _cr_lhz
             _p_clamp["position_m"][0] = float(np.clip(
@@ -11012,9 +11309,7 @@ If position looks approximately correct, set position_correct=true."""
         """True if `_pp` overlaps any non-carpet/non-wall-mounted neighbour
         (uses SAT on hulls when available; AABB fallback)."""
         _R = np.array(_pp.get("rotation_3x3", np.eye(3).tolist()), dtype=np.float64)
-        _sm = _pp.get("size_m", {})
-        _lhx = float(_sm.get("width_m", 0.5)) / 2.0
-        _lhz = float(_sm.get("depth_m", 0.5)) / 2.0
+        _lhx, _lhz = _local_half_xz(_pp)
         _hx = abs(float(_R[0][0])) * _lhx + abs(float(_R[0][2])) * _lhz
         _hz = abs(float(_R[2][0])) * _lhx + abs(float(_R[2][2])) * _lhz
         for _q in placements:
@@ -11592,8 +11887,10 @@ If position looks approximately correct, set position_correct=true."""
                               f"but mesh footprints clear — false collision, not pushed")
                         continue
                     cx, cz = float(_p["position_m"][0]), float(_p["position_m"][2])
-                    w  = float(_p["size_m"]["width_m"])
-                    d  = float(_p["size_m"]["depth_m"])
+                    # world extents (rotation- and front-axis-aware), not the
+                    # semantic width/depth, which are swapped for X-front meshes
+                    w  = float(ax1 - ax0)
+                    d  = float(az1 - az0)
                     bcx, bcz = (bx0 + bx1) / 2, (bz0 + bz1) / 2
                     # A central coffee table belongs AT the sofa's front edge — its
                     # silhouette (mask) position legitimately abuts/overlaps the sofa
@@ -11607,6 +11904,45 @@ If position looks approximately correct, set position_correct=true."""
                             and _q.get("type", "").lower().replace("-", "_") in _SOFA_LIKE):
                         print(f"  [layout/push] idx={_p.get('index')} (coffee_table) kept "
                               f"at silhouette/sofa-front — sofa-overlap exempt")
+                        continue
+                    # Banquette: a dining table pulled up to a sofa/bench used as its
+                    # seating overhangs the SEAT (living_room_01: table end sits over
+                    # the sofa cushion).  Overlap up to half the seat depth is that,
+                    # not a clash — pushing it shoved the table 1.1 m off its photo spot.
+                    _tp_b = _p.get("type", "").lower().replace("-", "_")
+                    _tq_b = _q.get("type", "").lower().replace("-", "_")
+                    _BENCHES = _SOFA_LIKE | {"bench"}
+                    _DTAB = {"dining_table", "kitchen_table", "table"}
+                    if ((_tp_b in _DTAB and _tq_b in _BENCHES)
+                            or (_tp_b in _BENCHES and _tq_b in _DTAB)):
+                        _seat_o = _q if _tq_b in _BENCHES else _p
+                        _seat_d = float((_seat_o.get("size_m") or {}).get("depth_m", 0.9))
+                        if min(ox, oz) <= 0.5 * _seat_d:
+                            print(f"  [layout/push] idx={_p.get('index')} ({_p.get('type')}) "
+                                  f"↔ idx={_q.get('index')} ({_q.get('type')}): table over "
+                                  f"seat {min(ox, oz)*100:.0f} cm ≤ half seat depth — banquette, exempt")
+                            continue
+                        if _seat_o is _p:
+                            print(f"  [layout/push] idx={_p.get('index')} ({_p.get('type')}) "
+                                  f"is the banquette seat — not moved for its table")
+                            continue
+                        _cx_b, _cz_b = float(_p["position_m"][0]), float(_p["position_m"][2])
+                        _ex = min(ox, oz) - 0.5 * _seat_d + 0.01
+                        if ox <= oz:
+                            _sg = 1.0 if _cx_b >= (bx0 + bx1) / 2 else -1.0
+                            _p["position_m"][0] = _cx_b + _sg * _ex
+                        else:
+                            _sg = 1.0 if _cz_b >= (bz0 + bz1) / 2 else -1.0
+                            _p["position_m"][2] = _cz_b + _sg * _ex
+                        print(f"  [layout/push] idx={_p.get('index')} ({_p.get('type')}) "
+                              f"↔ idx={_q.get('index')} ({_q.get('type')}): banquette overhang "
+                              f"{min(ox, oz)*100:.0f} cm → pushed {_ex*100:.0f} cm to "
+                              f"half seat depth ({0.5*_seat_d*100:.0f} cm)")
+                        _clip(_p)
+                        a = _aabb(_p)
+                        if a is None:
+                            break
+                        ax0, az0, ax1, az1 = a
                         continue
                     # A dining/meeting table is intentionally SURROUNDED by its
                     # chairs (they overlap its rectangular AABB at the rim — a round
@@ -11797,8 +12133,9 @@ If position looks approximately correct, set position_correct=true."""
                     break
             _Rs = np.array(_p.get("rotation_3x3", np.eye(3).tolist()), float)
             _sm = _p["size_m"]; _w = float(_sm.get("width_m", 0.5)); _d = float(_sm.get("depth_m", 0.5))
-            _hx = abs(_Rs[0, 0]) * _w / 2 + abs(_Rs[0, 2]) * _d / 2
-            _hz = abs(_Rs[2, 0]) * _w / 2 + abs(_Rs[2, 2]) * _d / 2
+            _lx, _lz = _local_half_xz(_p, _w, _d)
+            _hx = abs(_Rs[0, 0]) * _lx + abs(_Rs[0, 2]) * _lz
+            _hz = abs(_Rs[2, 0]) * _lx + abs(_Rs[2, 2]) * _lz
             _xc, _zc = float(_p["position_m"][0]), float(_p["position_m"][2])
             # distance from the footprint edge to each wall (skip the front/camera wall)
             _dists = {"left": _xc - _hx, "right": _snap_rw - (_xc + _hx), "back": _zc - _hz}
@@ -11825,8 +12162,10 @@ If position looks approximately correct, set position_correct=true."""
         if not _R_arr or not _sm:
             continue
         _R_p = np.array(_R_arr, dtype=np.float64)
-        _w_m = float(_sm.get("width_m", 0))
-        _d_m = float(_sm.get("depth_m", 0))
+        # raw mesh-X/Z extents (width/depth are semantic — see _local_half_xz);
+        # using width on mesh-X put living_room_01's sofa 1.08 m off its wall
+        _hx_m, _hz_m = _local_half_xz(_p)
+        _w_m, _d_m = 2.0 * _hx_m, 2.0 * _hz_m
         if _wa == "left":
             _eff_d = abs(float(_R_p[0, 0])) * _w_m + abs(float(_R_p[0, 2])) * _d_m
             _p["position_m"][0] = _eff_d / 2.0 + _flush_gap_save
@@ -11901,6 +12240,10 @@ If position looks approximately correct, set position_correct=true."""
                 _w = float(_sz.get("width_m", 0)); _d = float(_sz.get("depth_m", 0))
                 if _w <= 0 or _d <= 0:
                     continue
+                # size_m is semantic (width across the front); convert to the
+                # mesh-local X/Z extents before combining with R.
+                _lhx, _lhz = _local_half_xz(_p)
+                _w, _d = 2.0 * _lhx, 2.0 * _lhz
                 _R = _p.get("rotation_3x3")
                 if _R is not None:
                     _c = abs(float(_R[0][0])); _s = abs(float(_R[0][2]))
