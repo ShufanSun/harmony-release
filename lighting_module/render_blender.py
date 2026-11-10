@@ -176,6 +176,22 @@ def render(out_dir: str | Path, sources: list[dict] | None = None,
     # only furniture+decorations (no shell) and can be a stale intermediate, so
     # it renders objects floating in a grey void.
     scene_glb = out / "scene_full.glb"
+    # The lighting stage runs BEFORE assemble_scene, so on a --rerun-dir resume
+    # scene_full.glb is the PREVIOUS run's scene: living_room_01's re-placed
+    # furniture rendered with the old layout. Use it only if it is newer than
+    # every placement that feeds it; otherwise fall back to this run's scene.
+    if scene_glb.exists():
+        _feeds = [out / "furniture" / "furniture_placements.json",
+                  out / "decorations" / "placements" / "decoration_placements.json",
+                  out / "decorations" / "placements" / "scene_with_decoration.glb",
+                  out / "furniture" / "scene_with_furniture.glb"]
+        _newest = max((f.stat().st_mtime for f in _feeds if f.exists()), default=0.0)
+        print(f"[blender] scene_full.glb mtime={scene_glb.stat().st_mtime:.0f} "
+              f"newest feed mtime={_newest:.0f}")
+        if scene_glb.stat().st_mtime < _newest:
+            print(f"[blender] scene_full.glb is older than this run's placements "
+                  f"(stale from a previous run) — not using it")
+            scene_glb = out / "__stale_scene_full__"
     if not scene_glb.exists():
         scene_glb = out / "decorations" / "placements" / "scene_with_decoration.glb"
     if not scene_glb.exists():
