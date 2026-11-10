@@ -5038,7 +5038,11 @@ def run(output_dir: str | Path, first_only: bool = False, animate: bool = False,
             )
             if facing == "toward_room" and furn_type.lower() not in _SEATING_TYPES:
                 R_furn = _rot_matrix(furn)
-                fwd = R_furn @ np.array([0.0, 0.0, 1.0])
+                # The furniture's real front is R @ _local_front (the GLB's
+                # detected front), not R @ +Z — office8's desk has
+                # _local_front=-Z, so +Z aimed the monitor/lamp at the wall.
+                fwd = R_furn @ np.array(furn.get("_local_front") or [0.0, 0.0, 1.0],
+                                        dtype=np.float64)
                 fwd[1] = 0.0
                 fwd_n = float(np.linalg.norm(fwd))
                 if fwd_n > 0.01:
