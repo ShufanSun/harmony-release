@@ -239,6 +239,97 @@ a traceback and the pipeline continues to the next one.
 
 ---
 
+## How the pipeline runs
+
+`main.py` runs these stages in order. Each stage reads the previous stages'
+files from the output directory and writes its own, so any run can be resumed
+from any stage (see *Resuming* below).
+
+| # | Stage | What it does | Main outputs |
+|---|---|---|---|
+| 1 | `floorplan` | VLM room parse, VGGT depth + camera, room box, camera check (VLM labels each wall on a render and the camera is realigned until the labels match the photo) | `walls.obj`, `camera.json`, `camera_vggt.json`, `vggt/`, `camera_check/` |
+| 2 | `geometry_refine` | Extends walls to their measured depth extent | `walls.obj` |
+| 3 | `segment_scene` | Detects every object once (LocateAnything + SAM2) and sorts it into wall-mounted / ceiling / furniture / decoration by what it rests on; re-asks skipped types; a segment-everything pass finds misses | `scene_segmentation/`, `<level>/segment_results.json` |
+| 4 | `room_scale` | Metric scale from the VLM's real heights of floor-standing furniture (camera height is a weak prior); scales room + camera, keeps the camera inside | `room_scale.json` |
+| 5 | `gen_empty_room` | Removes the furniture from the photo (image-edit API) | `empty_room_ref.png` |
+| 6 | `texture_from_reference` | Backprojects the empty-room photo onto walls / floor / ceiling | `*_texture*.png`, `walls_metadata_ref.json` |
+| 7 | `outdoor_backdrop` | Outdoor scenes only: each building becomes a photo-textured facade at its measured depth | `background/backdrop.glb` |
+| 8–13 | `segment_wall_objects` … `wall_mounted_placement` | Wall objects: inpaint, rectify windows, build flat panels (windows, doors, art, boards, posters) or 3D meshes (squared to the wall, front side checked by the VLM), materials, placement | `wall_mounted/` |
+| 14–19 | `segment_furniture` … `furniture_materials` | Furniture: inpaint, VLM layout analysis, Hunyuan3D meshes, placement (VGGT-refined, yaw snapped to the top surface), materials; rugs are flat textured quads | `furniture/furniture_placements.json`, `furniture/scene_with_furniture.glb` |
+| 20–25 | `detect_missing_decorations` … `decoration_materials` | Decorations: support furniture chosen with the photo, position on that furniture and height taken from the photo's VGGT points, then a VLM nudge loop compares photo and render until they match | `decorations/placements/` |
+| 26–30 | `segment_ceiling_objects` … `ceiling_placement` | Ceiling fixtures | `ceiling/` |
+| 31 | `lighting` | VLM light estimate, then the final Cycles render is matched to the photo (exposure, white balance, per-light balance) | `lightings/lights.json`, `lightings/render_blender.png` |
+| 32 | `assemble_scene` | Shell + every object → one GLB | `scene_full.glb` |
+
+A stage that raises is logged and the pipeline continues; a stage whose input
+file is missing is skipped with the reason (`stage_outcomes.json`).
+
+### Indoor and outdoor scenes
+
+The VLM decides once per scene whether the photo is indoors or outdoors and
+caches the answer in `<output>/scene_mode.json` (force it with
+`SCENEWEAVE_SCENE_MODE=indoor|outdoor`). Outdoor scenes keep only a ground plane
+(no walls or ceiling), skip the wall-mounted and ceiling stages, take their
+scale from object heights (cars etc.), build buildings as facades, and are lit
+by an HDRI + sun. Indoor scenes run none of these branches.
+
+### Resuming
+
+```bash
+# re-run everything from one stage onward on an existing output directory
+python main.py --image <photo> --rerun-dir <output> \
+    --stages place_decorations decoration_materials segment_ceiling_objects \
+             inpaint_ceiling_objects ceiling_object_generation ceiling_materials \
+             ceiling_placement lighting assemble_scene
+```
+
+Generated meshes and inpaints already on disk are reused (a decoration mesh
+only if it was built from the same source image), so a resume only pays for
+the stages it re-runs. `room_scale` is applied once per room
+(`_room_scale_applied` in `camera_vggt.json`).
+
+### Pipeline settings
+
+All are optional; the defaults are what the paper's runs use.
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `SCENEWEAVE_SCENE_MODE` | `auto` | `indoor` / `outdoor` / `auto` (VLM decides) |
+| `SCENEWEAVE_UNIFIED_SEG` | `1` | `0` → per-stage segmentation instead of one scene pass |
+| `SCENEWEAVE_ROOM_SCALE` | `1` | `0` → skip the metric room-scale stage |
+| `SCENEWEAVE_SCALE_DEADBAND` | `1.08` | Scale corrections smaller than this factor are ignored |
+| `SCENEWEAVE_CAMERA_VLM_CHECK` | `1` | `0` → skip the wall-label camera check |
+| `SCENEWEAVE_VGGT_RECT_YAW` | `1` | `0` → don't snap box-like furniture to its VGGT top-surface yaw |
+| `SCENEWEAVE_CANON_FLAT` | `1` | `0` → don't square flat wall meshes / check their front side |
+| `SCENEWEAVE_DECO_VGGT_REL` | `1` | `0` → don't take decoration positions from the photo's VGGT points |
+| `SCENEWEAVE_DECO_VGGT_SIZE` | `1` | `0` → don't take decoration heights from VGGT |
+| `SCENEWEAVE_DECO_NUDGE` | `1` | `0` → skip the photo-vs-render decoration nudge loop |
+| `SCENEWEAVE_LIGHT_MATCH` | `1` | `0` → skip matching the Cycles render to the photo |
+| `SCENEWEAVE_HDRI` | `courtyard.exr` | Outdoor HDRI (absolute path, or a Blender bundled studio light) |
+| `SCENEWEAVE_LA_MAX_SIDE` | `1536` | Detector input size (lower it on a busy GPU) |
+| `SCENEWEAVE_MISSING_HINTS` | — | Path to a `missing_report.json`; segmentation re-asks each missing item |
+| `SCENEWEAVE_DIRECT_CROP` | `0` | Testing only: `all` builds objects straight from their segmentation crop, no inpainting |
+| `SCENEWEAVE_PROXY_MESH` | `0` | Testing only: `1` uses coarse stand-in meshes instead of Hunyuan3D |
+
+### Checklist for running a scene (people or agents)
+
+1. Start the three servers (VLM, image edit, Hunyuan3D) or set the hosted-API
+   variables (*Backends* above); `main.py` runs in the `scenegen` env.
+2. `python main.py --image <photo> --output <dir>`; the log prints a banner per
+   stage and `[stage-time]` lines.
+3. Check `stage_outcomes.json` for failed or skipped stages, and
+   `missing_report.json` for objects in the photo that never got placed. To
+   recover them, re-run from `segment_scene` with
+   `SCENEWEAVE_MISSING_HINTS=<dir>/missing_report.json`.
+4. Per-stage renders to compare with the photo: `render_vggt_overlay.png`
+   (camera), `wall_mounted/placements/render_objects_placed.png`,
+   `furniture/render_furniture_placed.png`,
+   `decorations/placements/render_step_*.png`, `lightings/render_blender.png`.
+5. To redo part of a run, resume from that stage (*Resuming* above); never
+   delete `vggt/` or the mesh folders unless you want them rebuilt.
+
+---
+
 ## Project structure
 
 ```
