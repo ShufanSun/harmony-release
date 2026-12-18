@@ -33,6 +33,11 @@ from object_placement.furniture.object_generation import (
 def _reinpaint_opaque(output_dir: Path, seg_idx: int) -> Path | None:
     """Re-inpaint one decoration segment with an opaque-material qualifier
     and return its new image path, or None on failure."""
+    from object_placement import direct_crop as _dc
+    if not hasattr(_dc, "mark_text_driven"):   # older copy loaded by a running process
+        import importlib; _dc = importlib.reload(_dc)
+    if _dc.mode() == "all":
+        _dc.mark_text_driven(output_dir / "decorations", seg_idx)
     from object_placement.decorations.inpaint_decorations import run as run_inpaint
 
     decor_dir = output_dir / "decorations"
@@ -134,11 +139,19 @@ def run(
             print("  no source image — skipping")
             continue
 
-        if glb_path.exists():
+        # reuse only a mesh built from THIS source image: a re-segmented pass renumbers
+        # decorations, and index+name alone reused another object's mesh (12-18: the
+        # living room's pizza-box slot got pass 1's paper-bag mesh)
+        import hashlib as _hl
+        _sig = _hl.md5(src.read_bytes()).hexdigest() if src.exists() else ""
+        _sigp = glb_path.with_suffix(".src.md5")
+        if glb_path.exists() and (not _sigp.exists() or _sigp.read_text().strip() == _sig):
             print(f"  reusing existing {glb_path.name}")
             seg["glb_file"] = str(glb_path.relative_to(out_dir))
             success += 1
             continue
+        if glb_path.exists():
+            print(f"  {glb_path.name} was built from a different source image — regenerating")
 
         if not src.exists():
             print(f"  source file missing — skipping idx={seg_idx}")
@@ -154,6 +167,7 @@ def run(
                 print(f"  [reinpaint] failed — skipping idx={seg_idx}")
                 continue
             try:
+                seg["inpaint_file"] = new_src.name; seg["inpaint_source"] = "inpaint"
                 gen_ok = _generate_hunyuan(new_src, glb_path, texture=texture)
             except HunyuanUnmeshableError as e2:
                 print(f"  [hunyuan] still unmeshable after re-inpaint: {e2}")
@@ -167,6 +181,7 @@ def run(
             continue
 
         print(f"  saved → {glb_path}")
+        _sigp.write_text(_sig)
         seg["glb_file"] = str(glb_path.relative_to(out_dir))
         success += 1
 

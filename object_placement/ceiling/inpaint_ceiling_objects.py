@@ -195,7 +195,9 @@ def run(output_dir: str | Path,
         prompt = _build_prompt(obj_type, phrase, has_rod=has_rod)
         neg = _CEIL_NEG if has_rod else _CEIL_NEG_NOROD
         print(f"  prompt: {prompt[:110]}")
-        result = _raw_edit(canvas, prompt, neg, _DEFAULT_CFG)
+        result = _raw_edit(canvas, prompt, neg,
+                           max(_DEFAULT_CFG * 1.8, 7.0) if seg.get("inpaint_text_driven")
+                           else _DEFAULT_CFG)
         if result is None:
             print("  edit failed — skipping.")
             continue

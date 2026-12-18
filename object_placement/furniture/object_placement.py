@@ -447,6 +447,10 @@ Before placing each object, verify FIVE things:
      positions clearly depict parts of the SAME PHYSICAL OBJECT, keep ONLY the
      one with the largest bounding box and EXCLUDE the rest with "exclude": true
      and "exclude_reason": "fragment of idx=<kept_index>" (or similar).
+     NOT a fragment: a segment that stands on the floor on its OWN legs or
+     base is a separate piece even when it matches a neighbour's material —
+     e.g. a woven footstool/ottoman in front of a woven lounge chair, a
+     matching side table beside a sofa, a second chair of a pair.  Keep it.
 
 GEOMETRIC DEPTH PRIOR
 Objects with a smaller image-y for their bbox centre appear higher in the

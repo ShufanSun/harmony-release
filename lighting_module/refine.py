@@ -132,6 +132,40 @@ def _apply_offset_delta(base: list[float], delta) -> list[float]:
             for b, d in zip(base, delta)]
 
 
+def damp_deltas(deltas: dict, k: float) -> dict:
+    """Scale every requested change by k (0<k<=1): multipliers m -> m**k, colour and
+    offset deltas -> k*delta.  Used to shrink the step after the VLM's direction flips."""
+    if k >= 1.0:
+        return deltas
+    import copy
+    d = copy.deepcopy(deltas)
+
+    def _m(v):
+        try:
+            return float(v) ** k if v is not None and float(v) > 0 else v
+        except (TypeError, ValueError):
+            return v
+
+    def _v(v):
+        try:
+            return [float(x) * k for x in v] if isinstance(v, (list, tuple)) else v
+        except (TypeError, ValueError):
+            return v
+
+    if "global_intensity_mult" in d:
+        d["global_intensity_mult"] = _m(d["global_intensity_mult"])
+    entries = [d.get("ambient_delta")] if isinstance(d.get("ambient_delta"), dict) else []
+    for key in ("directional_delta", "point_light_deltas", "window_deltas"):
+        entries += [e for e in (d.get(key) or []) if isinstance(e, dict)]
+    for e in entries:
+        if "intensity_mult" in e:
+            e["intensity_mult"] = _m(e["intensity_mult"])
+        for kk in ("color_delta", "offset_delta_m"):
+            if kk in e:
+                e[kk] = _v(e[kk])
+    return d
+
+
 def apply_deltas(lights: dict, deltas: dict) -> dict:
     """Return a new lights dict with `deltas` applied (clipped to safe ranges)."""
     new = {

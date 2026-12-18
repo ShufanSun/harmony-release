@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from pathlib import Path
 
 import numpy as np
@@ -128,11 +129,25 @@ def build_room_shell(out_root: Path) -> list[trimesh.Trimesh]:
 
     # ── Floor (y = y0); UV maps (x, z) ───────────────────────────────────────
     t = _tile("floor", W)
+    from scene_mode import is_outdoor
+    if is_outdoor(out_root):
+        # outdoor: the box is only a bounds estimate — extend the ground well past it
+        # (same texture tile size, so it repeats instead of stretching)
+        pad = float(os.environ.get("SCENEWEAVE_OUTDOOR_GROUND_PAD", "40"))
+        _bdj = out_root / "background" / "backdrop.json"
+        if _bdj.exists():   # the ground reaches the farthest building
+            pad = max(pad, float(json.loads(_bdj.read_text()).get("max_dist_m", 0)) + 10.0)
+        x0, z0, x1, z1 = x0 - pad, z0 - pad, x1 + pad, z1 + pad
+        W, Dd = x1 - x0, z1 - z0
     shells.append(_quad(
         [np.array([x0, y0, z0]), np.array([x1, y0, z0]),
          np.array([x1, y0, z1]), np.array([x0, y0, z1])],
         np.array([[0, 0], [W / t, 0], [W / t, Dd / t], [0, Dd / t]]),
         _tex_for("floor", "floor_texture"), "floor", inward_to=ctr))
+
+    if is_outdoor(out_root):
+        print("[assemble] outdoor scene — ground plane only (no walls, no ceiling)")
+        return shells
 
     # ── Ceiling (y = y1); UV maps (x, z) ─────────────────────────────────────
     t = _tile("ceiling", 2.0)
@@ -187,6 +202,7 @@ def _find_object_scenes(out_root: Path) -> list[Path]:
     # wall-mounted scene GLB has varied names — glob for it.
     cands += sorted((out_root / "wall_mounted").rglob("scene_with_*.glb"))
     cands += sorted((out_root / "wall_mounted").rglob("placements/*scene*.glb"))
+    cands.append(out_root / "background" / "backdrop.glb")      # outdoor buildings
     seen, out = set(), []
     for p in cands:
         if p.exists() and p not in seen:

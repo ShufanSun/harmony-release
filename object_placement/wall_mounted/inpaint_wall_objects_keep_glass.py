@@ -383,10 +383,13 @@ def _inpaint_window(canvas: Image.Image, phrase: str) -> Image.Image | None:
     return _raw_edit(canvas, prompt, neg, cfg=3.5)
 
 
-def _call_edit(canvas: Image.Image, obj_type: str, phrase: str) -> Image.Image | None:
+def _call_edit(canvas: Image.Image, obj_type: str, phrase: str,
+               text_driven: bool = False) -> Image.Image | None:
     prompt = _build_prompt(obj_type, phrase)
     neg    = _TYPE_NEG.get(obj_type, _GLOBAL_NEG)
     cfg    = _TYPE_CFG.get(obj_type, _DEFAULT_CFG)
+    if text_driven:      # Hunyuan could not mesh the crop: let the prompt lead
+        cfg = max(cfg * 1.8, 7.0)
 
     print(f"  prompt (cfg={cfg}): {prompt[:120]}")
 
@@ -479,7 +482,8 @@ def run(output_dir: str | Path,
         if obj_type in ("window", "door"):
             result = _inpaint_window(canvas, phrase)
         else:
-            result = _call_edit(canvas, obj_type, phrase)
+            result = _call_edit(canvas, obj_type, phrase,
+                                text_driven=bool(seg.get("inpaint_text_driven")))
         if result is None:
             print("  edit failed — skipping.")
             continue

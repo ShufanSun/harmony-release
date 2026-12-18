@@ -523,6 +523,12 @@ def run(output_dir: str | Path, image_path: str) -> Path:
         # vases, framed photos). Without this the mantel-top decor is skipped
         # (elegant: objects on the fireplace mantel were missed).
         "fireplace", "mantel", "mantelpiece",
+        # Bathroom / workshop surfaces.  Without these the bathroom's vanity
+        # (soap, toiletries), bathtub (bath caddy tray), toilet and stool (small
+        # plant) were skipped, and every decoration on them was then dropped as
+        # "no-furniture" because its support was never in the analysis.
+        "vanity", "bathtub", "bath", "toilet", "sink", "counter", "worktop",
+        "stool", "bench", "workbench", "table", "trolley", "cart",
     }
 
     # Filter to surface types and build unique labels

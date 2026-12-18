@@ -56,6 +56,9 @@ _ALWAYS_SKIP_QC: set[str] = set()  # nothing skipped unconditionally
 # occluded (fg ≥ _GOOD_CANVAS_FG).  With a clear reference the model just needs
 # to enhance details, not be judged for shape correctness.
 _SKIP_QC_IF_GOOD = {"sofa", "bed", "bookcase", "cabinet", "armchair"}
+# Below this visible fraction the crop's pixel colour is mostly occluders, so
+# the short prompt describes the object from the VLM instead.
+_OCCLUDED_FG = 0.25
 _GOOD_CANVAS_FG  = 0.35   # ≥35% foreground pixels = "large and not heavily occluded"
 
 # Large pieces whose 3D-gen breaks when the inpaint reproduces a partial/occluded
@@ -889,6 +892,14 @@ def _call_edit(canvas: Image.Image | None, obj_type: str, phrase: str,
     _short = bool(os.environ.get("SCENEWEAVE_INPAINT_SHORT"))
     if _short:
         vlm_desc = None
+        # Heavily occluded pieces: the pixel colour average is mostly the
+        # occluders (office8's brass drum side table read as "dark brown and
+        # cream" off the chair legs and books → a wooden stool).  Ask the VLM
+        # what the target actually is, and let that replace the pixel colour.
+        if fg < _OCCLUDED_FG and crop is not None and not prompt_override:
+            vlm_desc = _vlm_describe_canvas(
+                masked_canvas if masked_canvas is not None else canvas,
+                obj_type, crop=crop)
         neg = ("blurry, low quality, cropped, cut-off, incomplete, "
                "other furniture, room background, people, text, watermark")
     else:
@@ -998,6 +1009,9 @@ def _call_edit(canvas: Image.Image | None, obj_type: str, phrase: str,
         if _short and not prompt_override and not reconstruct_mode:
             t = obj_type.replace("_", " ")
             pre = f"{colour} {material} ".strip() + " " if (colour or material) else ""
+            if vlm_desc:
+                pre = (f"Target object (seen in the photo, trust this over the label): "
+                       f"{vlm_desc} ")
             short_txt = (
                 f"Extract the {t} shown and amodally complete it into a single, whole "
                 f"{t} on a plain grey background. Keep its exact shape, colour, material "
@@ -1309,7 +1323,8 @@ def run(output_dir: str | Path,
         # cabinetry keeps getting dropped.
         if crop_file and (seg_dir / crop_file).exists() and not seg.get("indoor_verified") \
                 and obj_type != "fireplace" \
-                and os.environ.get("SCENEWEAVE_NO_INDOOR_CHECK") != "1":
+                and os.environ.get("SCENEWEAVE_NO_INDOOR_CHECK") != "1" \
+                and not __import__("scene_mode").is_outdoor():   # outdoors everything is "outside"
             if not _vlm_is_indoor_object(seg_dir / crop_file, obj_type):
                 print(f"  [indoor-check] not an indoor object — skipping")
                 seg["skipped_reason"] = "not_indoor"
@@ -1358,8 +1373,11 @@ def run(output_dir: str | Path,
         result = _call_edit(canvas, obj_type, phrase,
                             crop=crop_img, masked_canvas=masked_canvas,
                             prompt_override=prompt_override,
-                            reconstruct_mode=(has_bbox_fallback
-                                              and obj_type in _RECONSTRUCT_TYPES))
+                            reconstruct_mode=((has_bbox_fallback
+                                               and obj_type in _RECONSTRUCT_TYPES)
+                                              # Hunyuan could not mesh the crop:
+                                              # text-driven (cfg >= 7) reconstruction
+                                              or bool(seg.get("inpaint_text_driven"))))
 
         if result is None:
             print("  edit failed — skipping.")

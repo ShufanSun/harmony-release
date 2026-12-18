@@ -50,6 +50,10 @@ _OVERLAP_TOL_M2 = 0.02
 _WALL_TOL_M = 0.02
 # Leave this much air after separating two pieces.
 _MARGIN_M = 0.04
+# A chair may tuck this far under its dining table without counting as a clash.
+_CHAIR_TUCK_M = 0.25
+# Never push a piece further than this from where its photo silhouette put it.
+_MAX_PUSH_FROM_PHOTO_M = 0.6
 
 
 def _prio(o) -> int:
@@ -264,6 +268,20 @@ def audit(placements: list[dict], room_w: float, room_d: float,
                 if res is None:
                     continue
                 axis, depth = res
+                # Intentional overlaps: chairs tucked at a dining table, and a
+                # dining table overhanging the seat of its sofa/bench (banquette).
+                _ta = str(a.get("type", "")).lower().replace("-", "_")
+                _tb = str(b.get("type", "")).lower().replace("-", "_")
+                _pair = {_ta, _tb}
+                _DT = {"dining_table", "kitchen_table", "table", "desk"}
+                _CH = {"chair", "office_chair", "stool"}
+                _BN = {"sofa", "couch", "loveseat", "sectional", "bench"}
+                if _pair & _DT and _pair & _CH and depth <= _CHAIR_TUCK_M:
+                    continue
+                if _pair & _DT and _pair & _BN:
+                    _seat = a if _ta in _BN else b
+                    if depth <= 0.5 * float((_seat.get("size_m") or {}).get("depth_m", 0.9)):
+                        continue
                 # The lower-priority piece yields; ties go to the smaller one.
                 if _prio(a) == _prio(b):
                     sa = float((fa.max(0) - fa.min(0)).prod())
@@ -294,6 +312,18 @@ def audit(placements: list[dict], room_w: float, room_d: float,
                         continue               # nowhere legal to go — leave it
                 p = mover["position_m"]
                 before = [round(float(p[0]), 4), round(float(p[2]), 4)]
+                # Never push a piece far from where its photo silhouette put it:
+                # a large overlap is a sizing/placement error upstream, and
+                # translating it 0.5-1 m just moves the error (living_room_01).
+                _org = mover.get("_photo_xz") or mover.get("_mask_origin_xz")
+                if _org is not None:
+                    _nx = float(p[0]) + float(push[0]); _nz = float(p[2]) + float(push[1])
+                    if math.hypot(_nx - float(_org[0]), _nz - float(_org[1])) > _MAX_PUSH_FROM_PHOTO_M:
+                        findings.append({"kind": "push_blocked_far_from_photo",
+                                         "index": mover.get("index"), "type": mover.get("type"),
+                                         "other": other.get("index"),
+                                         "penetration_m": round(float(depth), 4)})
+                        continue
                 p[0] = min(max(float(p[0]) + float(push[0]), 0.0), room_w)
                 p[2] = min(max(float(p[2]) + float(push[1]), 0.0), room_d)
                 after = [round(float(p[0]), 4), round(float(p[2]), 4)]

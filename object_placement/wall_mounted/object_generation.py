@@ -74,6 +74,17 @@ def _reinpaint_opaque(output_dir: Path, idx: int) -> Path | None:
 #     wall art (crochet, tapestry, sculpture) should be detected as "other"
 #     (or another non-planar type) so it falls through to 3D generation.
 _WINDOW_PLANE_TYPES = {"window", "door", "art", "painting", "frame"}
+# 12-18: other flat wall pieces (the desk scene's chalkboard went to Hunyuan from a
+# perspective crop with the occluders bitten out, so it came out skewed and ragged,
+# not flat on the wall).  Any type containing one of these words is a flat plane.
+_FLAT_WALL_WORDS = ("chalkboard", "blackboard", "whiteboard", "board", "poster", "map",
+                    "calendar", "canvas", "print", "picture", "photo", "artwork",
+                    "painting", "sign", "notice", "tapestry_flat", "wall_art")
+
+
+def _is_flat_wall(obj_type: str) -> bool:
+    t = (obj_type or "").lower()
+    return t in _WINDOW_PLANE_TYPES or any(w in t for w in _FLAT_WALL_WORDS)
 
 
 def run(wall_mounted_dir: str | Path,
@@ -153,14 +164,14 @@ def run(wall_mounted_dir: str | Path,
             success += 1
             continue
 
-        if obj_type in _WINDOW_PLANE_TYPES:
+        if _is_flat_wall(obj_type):
             from object_placement.wall_mounted.generate_window_plane import make_window_plane
             from PIL import Image as _Image
             # Rectify every plane type: windows/doors are often captured at an
             # angle (perspective trapezoid); art/painting/frame need the same
             # fronto-parallel correction.
             _RECTIFY_TYPES = {"window", "door", "art", "painting", "frame"}
-            rectify = obj_type in _RECTIFY_TYPES
+            rectify = obj_type in _RECTIFY_TYPES or _is_flat_wall(obj_type)
             # SCENEWEAVE_NO_WINDOW_RECTIFY=1 keeps curtained/soft windows as a
             # flat plane straight from the segmentation instead of warping them
             # fronto-parallel (which turns a curtain into a narrow "frame" strip).
@@ -184,11 +195,17 @@ def run(wall_mounted_dir: str | Path,
             gen_ok = _generate_hunyuan(src, glb_path)
         except HunyuanUnmeshableError as e:
             print(f"  [hunyuan] {e}")
+            from object_placement import direct_crop as _dc
+            if not hasattr(_dc, "mark_text_driven"):   # older copy loaded by a running process
+                import importlib; _dc = importlib.reload(_dc)
+            if _dc.mode() == "all":
+                _dc.mark_text_driven(wm_dir, idx)
             new_src = _reinpaint_opaque(wm_dir.parent, idx)
             if new_src is None:
                 print(f"  [reinpaint] failed — skipping idx={idx}")
                 continue
             try:
+                seg["inpaint_file"] = new_src.name; seg["inpaint_source"] = "inpaint"
                 gen_ok = _generate_hunyuan(new_src, glb_path)
             except HunyuanUnmeshableError as e2:
                 print(f"  [hunyuan] still unmeshable after re-inpaint: {e2}")
@@ -198,6 +215,14 @@ def run(wall_mounted_dir: str | Path,
             print(f"  Hunyuan failed — skipping idx={idx}")
             continue
         print(f"  saved → {glb_path}")
+        try:   # flat generated meshes: normal out of the wall, edges vertical/horizontal
+            from object_placement.canonical_axes import canonicalize_flat, fix_front
+            canonicalize_flat(glb_path)
+            if True:   # every wall mesh: placement turns +Z toward the room
+                # which side is the front: ask the VLM against the photo crop
+                fix_front(glb_path, src, obj_type.replace("_", " "))
+        except Exception as _ce:
+            print(f"  [canon] skipped: {_ce}")
         seg["glb_file"] = str(glb_path.relative_to(wm_dir))
         success += 1
 

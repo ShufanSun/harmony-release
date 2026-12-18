@@ -136,6 +136,52 @@ def main():
             wcol = [g, g, g]
         bg.inputs[0].default_value = (*wcol, 1.0)
         bg.inputs[1].default_value = float(w["strength"])
+    _od = cfg.get("outdoor")
+    if _od and bg:
+        # outdoor: physical sky as the world, plus a sun lamp along the same direction
+        nt = scene.world.node_tree
+        sky = nt.nodes.new("ShaderNodeTexSky")
+        try:
+            sky.sky_type = 'NISHITA'
+        except Exception:
+            pass
+        d = g2b(_od["to_sun_m"]).normalized()
+        import math as _m
+        try:
+            sky.sun_elevation = _m.asin(max(-1.0, min(1.0, d.z)))
+            sky.sun_rotation = _m.atan2(d.y, d.x) - _m.pi / 2
+            sky.sun_disc = False
+        except Exception:
+            pass
+        hdri = _od.get("hdri")
+        if hdri and os.path.exists(hdri):
+            # HDRI lights the scene; the camera sees the clean physical sky behind
+            # the buildings (an HDRI's own street would clash with the photo's)
+            env = nt.nodes.new("ShaderNodeTexEnvironment")
+            env.image = bpy.data.images.load(hdri)
+            if _od.get("hdri_rot_z") is not None:
+                mp = nt.nodes.new("ShaderNodeMapping"); tc = nt.nodes.new("ShaderNodeTexCoord")
+                mp.inputs["Rotation"].default_value[2] = float(_od["hdri_rot_z"])
+                nt.links.new(tc.outputs["Generated"], mp.inputs["Vector"])
+                nt.links.new(mp.outputs["Vector"], env.inputs["Vector"])
+            bg_l = nt.nodes.new("ShaderNodeBackground"); bg_l.inputs[1].default_value = float(_od.get("hdri_strength", 1.0))
+            bg_c = nt.nodes.new("ShaderNodeBackground"); bg_c.inputs[1].default_value = float(_od.get("sky_strength", 0.6))
+            nt.links.new(env.outputs[0], bg_l.inputs[0]); nt.links.new(sky.outputs[0], bg_c.inputs[0])
+            lp = nt.nodes.new("ShaderNodeLightPath"); mix = nt.nodes.new("ShaderNodeMixShader")
+            nt.links.new(lp.outputs["Is Camera Ray"], mix.inputs[0])
+            nt.links.new(bg_l.outputs[0], mix.inputs[1]); nt.links.new(bg_c.outputs[0], mix.inputs[2])
+            wo = nt.nodes.get("World Output")
+            nt.links.new(mix.outputs[0], wo.inputs["Surface"])
+            print(f"[blender] outdoor: HDRI {os.path.basename(hdri)} lighting, sky for camera rays")
+        else:
+            nt.links.new(sky.outputs[0], bg.inputs[0])
+            bg.inputs[1].default_value = float(_od.get("sky_strength", 0.6))
+        sd = bpy.data.lights.new("sun", 'SUN')
+        sd.energy = float(_od.get("sun_strength", 3.0)); sd.angle = 0.03
+        so = bpy.data.objects.new("sun", sd)
+        scene.collection.objects.link(so)
+        so.rotation_euler = _aim_euler(-d)
+        print(f"[blender] outdoor: Nishita sky + sun (to-sun {tuple(round(x, 2) for x in d)})")
 
     # --- import the assembled scene ---
     bpy.ops.import_scene.gltf(filepath=cfg["scene_glb"])

@@ -37,6 +37,7 @@ CLI:
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import shutil
 import traceback
@@ -51,8 +52,11 @@ import object_placement._vlm_instrument  # noqa: F401  (no-op unless SCENEWEAVE_
 ALL_STAGES: list[str] = [
     "floorplan",
     "geometry_refine",
+    "segment_scene",
+    "room_scale",
     "gen_empty_room",
     "texture_from_reference",
+    "outdoor_backdrop",
     "segment_wall_objects",
     "inpaint_wall_objects",
     "rectify_windows",
@@ -227,11 +231,30 @@ STAGE_REQUIRES: "dict[str, list[str]]" = {
 }
 
 
+_OUTDOOR_SKIP = {
+    "geometry_refine",                       # fits wall/ceiling planes from depth
+    "segment_wall_objects", "inpaint_wall_objects", "rectify_windows",
+    "object_generation", "wall_mounted_materials", "wall_mounted_placement",
+    "segment_ceiling_objects", "inpaint_ceiling_objects",
+    "ceiling_object_generation", "ceiling_materials", "ceiling_placement",
+}
+
+
+def _outdoor() -> bool:
+    from scene_mode import is_outdoor
+    return is_outdoor(output_dir, ref_image)
+
+
 def _run_stage(name: str, fn) -> bool:
     """Run one stage. Returns True on success, False on skip/failure."""
     if name not in stages:
         print(f"[pipeline] Skipping '{name}'")
         stage_outcomes[name] = "skipped:not-requested"
+        return False
+    if name in _OUTDOOR_SKIP and _outdoor():
+        # outdoor mode: ground plane only — no walls to hang things on, no ceiling
+        print(f"[pipeline] outdoor scene — skipping '{name}' (no walls / ceiling)")
+        stage_outcomes[name] = "skipped:outdoor"
         return False
     missing = [r for r in STAGE_REQUIRES.get(name, [])
                if not (output_dir / r).exists()]
@@ -264,6 +287,24 @@ def _run_stage(name: str, fn) -> bool:
 #   → wall mesh (walls.obj) → per-wall textures → base render
 # ─────────────────────────────────────────────────────────────────────────────
 
+
+def _inpaint_needed(domain: str, run_inpaint):
+    """Inpaint only the segments whose crop is not good enough as it is."""
+    from object_placement import direct_crop
+    need = direct_crop.prepare(output_dir, domain)
+    if need is None:
+        return run_inpaint(output_dir=output_dir)
+    if need:
+        return run_inpaint(output_dir=output_dir, indices=need)
+    return output_dir / domain / "inpainted"
+
+
+def _verify_crops(domain: str, run_inpaint, regenerate) -> None:
+    from object_placement import direct_crop
+    direct_crop.verify(output_dir, domain,
+                       lambda idxs: run_inpaint(output_dir=output_dir, indices=idxs),
+                       regenerate)
+
 def _stage_floorplan() -> None:
     results.update(run_pipeline(
         image_path=ref_image,
@@ -271,6 +312,12 @@ def _stage_floorplan() -> None:
     ))
 
 
+# the real input photo, for modules that need it (decorations, chair count)
+os.environ.setdefault("SCENEWEAVE_REF_IMAGE", str(Path(ref_image).resolve()))
+# scene_mode.is_outdoor() finds the scene folder from here (outdoor mode is gated on it)
+os.environ.setdefault("SCENEWEAVE_OUTPUT_DIR", str(Path(output_dir).resolve()))
+if "floorplan" in stages:
+    _outdoor()          # decide indoor / outdoor once, cached in scene_mode.json
 _run_stage("floorplan", _stage_floorplan)
 
 
@@ -296,6 +343,60 @@ def _stage_geometry_refine() -> None:
 
 
 _run_stage("geometry_refine", _stage_geometry_refine)
+
+# Unified scene segmentation: detect every object once, group by hierarchy
+# level (wall-mounted / furniture / decoration / ceiling) and write all four
+# contracts here; the per-domain segment stages below then reuse them.
+def _unified_seg() -> bool:
+    from object_placement.segmentation_la_sam2 import unified_enabled
+    return unified_enabled() and (output_dir / "scene_segmentation" /
+                                  "scene_boxes.json").exists()
+
+
+def _stage_segment_scene() -> None:
+    from object_placement.segmentation_la_sam2 import run_scene, unified_enabled
+    if not unified_enabled():
+        print("[segment_scene] SCENEWEAVE_UNIFIED_SEG=0 — per-stage segmentation")
+        return
+    results["scene_segmentation_dir"] = str(run_scene(output_dir=output_dir,
+                                                      image_path=ref_image,
+                                                      no_verify=no_vlm))
+
+
+_run_stage("segment_scene", _stage_segment_scene)
+
+
+# Metric room scale (3D-FRONT test 12-18: the room's shape is right but its scale was
+# off 0.56-1.73x and 3/8 cameras sat outside the box).  Fuses the VLM's real heights of
+# floor-standing furniture with the camera height, scales room + camera, and keeps the
+# camera inside the room.  Runs once per room, before the empty-room render and the
+# texture bake, so every later stage sees the corrected room.
+def _stage_room_scale() -> None:
+    if os.environ.get("SCENEWEAVE_ROOM_SCALE", "1") == "0":
+        print("[room_scale] SCENEWEAVE_ROOM_SCALE=0 — off"); return
+    cp = output_dir / "camera_vggt.json"
+    if not cp.exists():
+        print("[room_scale] no camera_vggt.json — skipping"); return
+    if "_room_scale_applied" in json.loads(cp.read_text()):
+        print("[room_scale] already applied to this room — skipping"); return
+    from floorplan import scale_fusion as SF
+    try:
+        est = SF.estimate(output_dir, ref_image)
+    except Exception as exc:
+        print(f"[room_scale] estimate failed ({exc}) — scale 1, camera-inside only")
+        est = {"scale": 1.0, "votes": []}
+    SF.apply(output_dir, est["scale"])
+    for name in ("camera_vggt.json", "camera.json"):
+        q = output_dir / name
+        if q.exists():
+            c = json.loads(q.read_text()); c["_room_scale_applied"] = est["scale"]
+            q.write_text(json.dumps(c, indent=2))
+    (output_dir / "room_scale.json").write_text(json.dumps(est, indent=2, default=float))
+    results["room_scale"] = est["scale"]
+
+
+_run_stage("room_scale", _stage_room_scale)
+
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Step 2 — Generate empty-room reference image
@@ -349,6 +450,18 @@ def _stage_texture_from_reference() -> None:
 
 _run_stage("texture_from_reference", _stage_texture_from_reference)
 
+
+# Outdoor only: every building becomes a facade at its measured depth, textured from
+# the photo (indoor scenes skip this stage entirely).
+def _stage_outdoor_backdrop() -> None:
+    if not _outdoor():
+        print("[outdoor_backdrop] indoor scene — nothing to do"); return
+    from object_placement.outdoor_backdrop import run as _bd
+    _bd(output_dir, ref_image)
+
+
+_run_stage("outdoor_backdrop", _stage_outdoor_backdrop)
+
 # ─────────────────────────────────────────────────────────────────────────────
 # Steps 4–8 — Wall-mounted objects
 # ─────────────────────────────────────────────────────────────────────────────
@@ -382,7 +495,14 @@ def _recover_missed(domain: str) -> None:
         print(f"[recover:{domain}] skipped: {exc}")
 
 
+
+
 def _stage_segment_wall_objects() -> None:
+    if _unified_seg():
+        print("[segment_wall_objects] using unified scene segmentation")
+        results["wall_mounted_dir"] = str(output_dir / "wall_mounted")
+        _recover_missed("wall")
+        return
     from object_placement.segmentation_la_sam2 import run as run_seg
     results["wall_mounted_dir"] = str(run_seg(output_dir=output_dir,
                                               image_path=ref_image, domain="wall",
@@ -395,7 +515,7 @@ _run_stage("segment_wall_objects", _stage_segment_wall_objects)
 
 def _stage_inpaint_wall_objects() -> None:
     from object_placement.wall_mounted.inpaint_wall_objects_keep_glass import run as run_inpaint
-    results["wall_mounted_inpainted_dir"] = str(run_inpaint(output_dir=output_dir))
+    results["wall_mounted_inpainted_dir"] = str(_inpaint_needed("wall_mounted", run_inpaint))
 
 
 _run_stage("inpaint_wall_objects", _stage_inpaint_wall_objects)
@@ -414,6 +534,10 @@ def _stage_object_generation() -> None:
     results["wall_mounted_objects_dir"] = str(
         run_object_gen(wall_mounted_dir=output_dir / "wall_mounted")
     )
+    from object_placement.wall_mounted.inpaint_wall_objects_keep_glass import run as run_inpaint
+    _verify_crops("wall_mounted", run_inpaint, lambda segs: run_object_gen(
+        wall_mounted_dir=output_dir / "wall_mounted",
+        types=sorted({s.get("type", "other") for s in segs})))
 
 
 _run_stage("object_generation", _stage_object_generation)
@@ -456,6 +580,11 @@ _run_stage("wall_mounted_placement", _stage_wall_mounted_placement)
 # ─────────────────────────────────────────────────────────────────────────────
 
 def _stage_segment_furniture() -> None:
+    if _unified_seg():
+        print("[segment_furniture] using unified scene segmentation")
+        results["furniture_dir"] = str(output_dir / "furniture")
+        _recover_missed("furniture")
+        return
     from object_placement.segmentation_la_sam2 import run as run_seg
     results["furniture_dir"] = str(run_seg(output_dir=output_dir,
                                            image_path=ref_image, domain="furniture",
@@ -469,7 +598,7 @@ _run_stage("segment_furniture", _stage_segment_furniture)
 
 def _stage_inpaint_furniture() -> None:
     from object_placement.furniture.inpaint_furniture import run as run_inpaint
-    results["furniture_inpainted_dir"] = str(run_inpaint(output_dir=output_dir))
+    results["furniture_inpainted_dir"] = str(_inpaint_needed("furniture", run_inpaint))
 
 
 _run_stage("inpaint_furniture", _stage_inpaint_furniture)
@@ -488,6 +617,9 @@ def _stage_furniture_object_generation() -> None:
     results["furniture_objects_dir"] = str(
         run_object_gen(furniture_dir=output_dir / "furniture")
     )
+    from object_placement.furniture.inpaint_furniture import run as run_inpaint
+    _verify_crops("furniture", run_inpaint, lambda segs: run_object_gen(
+        furniture_dir=output_dir / "furniture", indices=[s["index"] for s in segs]))
 
 
 _run_stage("furniture_object_generation", _stage_furniture_object_generation)
@@ -526,6 +658,11 @@ _run_stage("furniture_materials", _stage_furniture_materials)
 # ─────────────────────────────────────────────────────────────────────────────
 
 def _stage_detect_missing_decorations() -> None:
+    if _unified_seg():
+        # decorations were found and tied to their furniture by segment_scene
+        print("[detect_missing_decorations] unified segmentation — decorations "
+              "already segmented with their supports; skipping")
+        return
     from object_placement.decorations.detect_missing_decorations import run as run_detect
     results["decorations_detected"] = str(
         run_detect(output_dir=output_dir, image_path=ref_image)
@@ -536,6 +673,10 @@ _run_stage("detect_missing_decorations", _stage_detect_missing_decorations)
 
 
 def _stage_segment_decorations() -> None:
+    if _unified_seg():
+        print("[segment_decorations] using unified scene segmentation")
+        results["decorations_dir"] = str(output_dir / "decorations")
+        return
     from object_placement.segmentation_la_sam2 import run as run_seg
     results["decorations_dir"] = str(run_seg(output_dir=output_dir,
                                              image_path=ref_image, domain="decoration",
@@ -548,7 +689,7 @@ _run_stage("segment_decorations", _stage_segment_decorations)
 
 def _stage_inpaint_decorations() -> None:
     from object_placement.decorations.inpaint_decorations import run as run_inpaint
-    results["decorations_inpainted_dir"] = str(run_inpaint(output_dir=output_dir))
+    results["decorations_inpainted_dir"] = str(_inpaint_needed("decorations", run_inpaint))
 
 
 _run_stage("inpaint_decorations", _stage_inpaint_decorations)
@@ -559,6 +700,9 @@ def _stage_decoration_object_generation() -> None:
     results["decoration_objects_dir"] = str(
         run_3d(output_dir=output_dir)
     )
+    from object_placement.decorations.inpaint_decorations import run as run_inpaint
+    _verify_crops("decorations", run_inpaint, lambda segs: run_3d(
+        output_dir=output_dir, indices=[s["seg_index"] for s in segs]))
 
 
 _run_stage("decoration_object_generation", _stage_decoration_object_generation)
@@ -595,6 +739,10 @@ _run_stage("decoration_materials", _stage_decoration_materials)
 # ─────────────────────────────────────────────────────────────────────────────
 
 def _stage_segment_ceiling_objects() -> None:
+    if _unified_seg():
+        print("[segment_ceiling_objects] using unified scene segmentation")
+        results["ceiling_dir"] = str(output_dir / "ceiling" / "segmented")
+        return
     from object_placement.ceiling.segment_ceiling_objects import run as run_seg
     results["ceiling_dir"] = str(run_seg(output_dir=output_dir, image_path=ref_image))
 
@@ -604,7 +752,7 @@ _run_stage("segment_ceiling_objects", _stage_segment_ceiling_objects)
 
 def _stage_inpaint_ceiling_objects() -> None:
     from object_placement.ceiling.inpaint_ceiling_objects import run as run_inpaint
-    results["ceiling_inpainted_dir"] = str(run_inpaint(output_dir=output_dir))
+    results["ceiling_inpainted_dir"] = str(_inpaint_needed("ceiling", run_inpaint))
 
 
 _run_stage("inpaint_ceiling_objects", _stage_inpaint_ceiling_objects)
@@ -617,6 +765,10 @@ def _stage_ceiling_object_generation() -> None:
     results["ceiling_objects_dir"] = str(
         run_object_gen(wall_mounted_dir=output_dir / "ceiling")
     )
+    from object_placement.ceiling.inpaint_ceiling_objects import run as run_inpaint
+    _verify_crops("ceiling", run_inpaint, lambda segs: run_object_gen(
+        wall_mounted_dir=output_dir / "ceiling",
+        types=sorted({s.get("type", "other") for s in segs})))
 
 
 _run_stage("ceiling_object_generation", _stage_ceiling_object_generation)

@@ -130,6 +130,32 @@ def _strip_colour_words(text: str) -> str:
     return out or text
 
 
+def _describe_crop(crop: Image.Image, phrase: str) -> str | None:
+    """One short VLM description of what the photo crop really shows."""
+    try:
+        import base64 as _b64m, io as _io
+        from object_placement.vlm_backend import vlm_post
+        im = crop.copy(); im.thumbnail((512, 512))
+        buf = _io.BytesIO(); im.save(buf, format="PNG")
+        txt = (f"This photo crop shows a '{phrase}'. Describe THIS object as it actually "
+               "appears, in one noun phrase of at most 14 words: colour, material, shape and "
+               "state (open/closed, empty/full, what is on or in it). Say 'empty' if it is "
+               "empty. Do not mention the surroundings. Reply with the phrase only.")
+        payload = {"model": "qwen3", "max_tokens": 60,
+                   "chat_template_kwargs": {"enable_thinking": False},
+                   "messages": [{"role": "user", "content": [
+                       {"type": "text", "text": txt},
+                       {"type": "image_url", "image_url": {"url": "data:image/png;base64,"
+                                                           + _b64m.b64encode(buf.getvalue()).decode()}}]}]}
+        r = vlm_post(payload, timeout=180); r.raise_for_status()
+        out = r.json()["choices"][0]["message"]["content"]
+        out = re.sub(r"<think>[\s\S]*?</think>", "", out).strip().strip('"').strip().rstrip(".")
+        return out if 2 <= len(out.split()) <= 20 else None
+    except Exception as e:
+        print(f"    [describe] failed: {e}")
+        return None
+
+
 def _inject_colour_into_description(description: str, colour: str) -> str:
     """Prepend colour to description if no colour word is already present."""
     desc_lower = description.lower()
@@ -535,7 +561,7 @@ def run(output_dir: str | Path, no_vlm: bool = False,
             continue
         phrase = seg.get("phrase", "decoration")
         ftype = seg.get("furniture_type", "furniture")
-        text_only = seg.get("text_only", False)
+        text_only = seg.get("text_only", False) or bool(seg.get("inpaint_text_driven"))
         furn_idx = seg.get("furniture_index", -1)
 
         # Tiny / low-resolution source: a decoration that occupies only a few
@@ -604,6 +630,19 @@ def run(output_dir: str | Path, no_vlm: bool = False,
                     break
         if not description:
             description = obj_desc
+        # 12-18: a text-driven regeneration with only the bare name ("pizza box")
+        # invents the object: the living room's EMPTY open white cardboard pizza box
+        # came back as a dark-grey box holding a pepperoni pizza.  Describe what the
+        # photo crop actually shows, and let that description own the colour.
+        _vlm_desc = False
+        if (text_only or seg.get("inpaint_text_driven")) and \
+                len(str(description or phrase).split()) <= 3:
+            _cf = seg.get("crop_file")
+            if _cf and (seg_dir / _cf).exists():
+                _d = _describe_crop(Image.open(seg_dir / _cf).convert("RGB"), phrase)
+                if _d:
+                    print(f"    [describe] photo crop → '{_d}'")
+                    description, _vlm_desc = _d, True
 
         # Strip all furniture/spatial context from description so it doesn't
         # bleed into the generation prompt (e.g. "on the sofa", "on the backrest",
@@ -651,7 +690,7 @@ def run(output_dir: str | Path, no_vlm: bool = False,
                     _colour_ref = Image.open(seg_dir / _cf).convert("RGB")
                 except Exception:
                     _colour_ref = None
-        if _colour_ref is not None:
+        if _colour_ref is not None and not _vlm_desc:
             extracted_colour = _extract_crop_colour(_colour_ref)
             if extracted_colour:
                 orig_desc = description or phrase

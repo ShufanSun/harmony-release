@@ -3401,7 +3401,8 @@ def _overlay_glbs(
         #     threshold in _rasterize_vc_tri and get silently dropped → splat
         #     fills them in.
         # Splat runs second and z-tests each pixel, so it only fills holes.
-        if obj_type_p in ("window", "door", "art", "painting", "frame"):
+        from object_placement.wall_mounted.object_generation import _is_flat_wall as _ifw
+        if obj_type_p in ("window", "door", "art", "painting", "frame") or _ifw(obj_type_p):
             n_tris = 0
             for tri in faces:
                 i0, i1, i2 = int(tri[0]), int(tri[1]), int(tri[2])

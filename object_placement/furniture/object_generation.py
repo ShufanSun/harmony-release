@@ -71,6 +71,11 @@ def _generate_hunyuan(image_path: Path, glb_path: Path,
     import base64
     import time as _time
 
+    if os.environ.get("SCENEWEAVE_PROXY_MESH") == "1":
+        # placement tests: a coarse procedural stand-in instead of image-to-3D
+        from object_placement.proxy_mesh import build_proxy
+        return build_proxy(Path(image_path), Path(glb_path))
+
     hunyuan_only = bool(os.environ.get("SCENEWEAVE_HUNYUAN_ONLY"))
     img_b64 = base64.b64encode(image_path.read_bytes()).decode()
     glb_path.parent.mkdir(parents=True, exist_ok=True)
@@ -332,6 +337,11 @@ def _reinpaint_opaque(output_dir: Path, idx: int, obj_type: str) -> Path | None:
     """Re-inpaint one segment as an opaque material and return its new image
     path, or None on failure. Used when Hunyuan3D 404s on a segment (the
     known glass/transparent-object signature)."""
+    from object_placement import direct_crop as _dc
+    if not hasattr(_dc, "mark_text_driven"):   # older copy loaded by a running process
+        import importlib; _dc = importlib.reload(_dc)
+    if _dc.mode() == "all":
+        _dc.mark_text_driven(output_dir / "furniture", idx)
     from object_placement.furniture.inpaint_furniture import run as run_inpaint
 
     f_dir     = output_dir / "furniture"
@@ -443,7 +453,14 @@ def run(
             continue
 
         # ── Check existing GLB ───────────────────────────────────────────────
-        if glb_path.exists():
+        if glb_path.exists() and obj_type in _FLAT_TYPES:
+            # 12-18: a rug first typed "area_rug" got a Hunyuan mesh; once re-typed as a
+            # rug that object-space mesh was reused as if it were a world-space carpet
+            # (placed at the origin, ~0 area, so no rug in the render).  Flat types are
+            # always drawn as a flat quad from their texture: never reuse a mesh here.
+            print(f"  {obj_type}: flat type — ignoring existing {glb_path.name} (drawn as a flat quad)")
+            seg.pop("glb_file", None)
+        elif glb_path.exists():
             if vlm_check and obj_type not in _FLAT_TYPES:
                 print(f"  checking existing {glb_path.name} …")
                 if _vlm_ok(glb_path, src, obj_type, vlm_check):
@@ -495,6 +512,7 @@ def run(
                     print("  [reinpaint] failed — giving up on this object")
                     break
                 src = new_src
+                seg["inpaint_file"] = new_src.name; seg["inpaint_source"] = "inpaint"
                 try:
                     gen_ok = _generate_hunyuan(src, glb_path)
                 except HunyuanUnmeshableError as e2:

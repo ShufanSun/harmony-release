@@ -64,8 +64,12 @@ def run(output_dir: str | Path, image_path: str | Path | None = None,
     # so (pexels_2343465 — see the non-convergence warning below).  The loop
     # still exits as soon as the VLM says "converged", so well-behaved scenes
     # cost nothing extra.
+    # 0 (the default) = no iteration budget: refine until the VLM says it matches.
+    # Direction flips (too_bright <-> too_dim, too_warm <-> too_cool) halve the step
+    # size, so the loop closes in on the match instead of oscillating; it also stops
+    # when the step has shrunk below ~1% or the lights can no longer change (caps).
     if n_iterations is None:
-        n_iterations = int(os.environ.get("SCENEWEAVE_LIGHT_ITERS", "4"))
+        n_iterations = int(os.environ.get("SCENEWEAVE_LIGHT_ITERS", "0"))
     out_dir = Path(output_dir)
     light_dir = out_dir / "lightings"
     objects_dir = light_dir / "objects"
@@ -140,65 +144,84 @@ def run(output_dir: str | Path, image_path: str | Path | None = None,
     pyrender_path = light_dir / "render_pyrender_iter_0.png"
     render_pyrender.render(out_dir, lights, sources, pyrender_path)
 
-    # 5. VLM refinement loop
+    # 5. VLM refinement loop — runs until matched (see n_iterations above)
     refine_log: list[dict] = []
-    for it in range(1, max(1, int(n_iterations)) + 1):
+    damp, prev_b, prev_t = 1.0, 0, 0
+    _bdir = {"too_bright": 1, "too_dim": -1}
+    _tdir = {"too_warm": 1, "too_cool": -1}
+    it, stop_reason = 0, None
+    while True:
+        it += 1
+        if n_iterations and it > int(n_iterations):
+            stop_reason = "budget"
+            break
         if not preview_path.exists():
             print("[lighting] no preview to refine — stopping")
+            stop_reason = "no_preview"
             break
-        print(f"[lighting] refinement iteration {it}/{n_iterations}")
+        print(f"[lighting] refinement iteration {it}" + (f"/{n_iterations}" if n_iterations else ""))
         deltas = refine.request_deltas(image_path, preview_path, lights, sources)
         if deltas is None:
             print("[lighting] VLM returned no deltas — stopping refinement")
+            stop_reason = "no_deltas"
             break
 
         verdict = (deltas.get("verdict") or "").lower()
-        brightness = deltas.get("brightness_assessment", "?")
-        tone = deltas.get("tone_assessment", "?")
+        brightness = str(deltas.get("brightness_assessment", "?")).lower()
+        tone = str(deltas.get("tone_assessment", "?")).lower()
         g_mult = deltas.get("global_intensity_mult", 1.0)
+        matched = "converged" in verdict or (brightness == "matches" and tone == "matches")
+        b, t = _bdir.get(brightness, 0), _tdir.get(tone, 0)
+        if (b and prev_b and b != prev_b) or (t and prev_t and t != prev_t):
+            damp *= 0.5
+            print(f"[lighting] direction flipped — step size now ×{damp:g}")
+        prev_b, prev_t = b or prev_b, t or prev_t
         print(f"[lighting] VLM iter {it}: brightness={brightness}  tone={tone}  "
-              f"global_mult={g_mult}  verdict={verdict!r}")
+              f"global_mult={g_mult}  verdict={verdict!r}  step×{damp:g}")
 
-        lights = refine.apply_deltas(lights, deltas)
+        entry = {"iteration": it, "brightness_assessment": brightness,
+                 "tone_assessment": tone, "global_intensity_mult": g_mult,
+                 "verdict": verdict, "step_scale": damp, "deltas": deltas}
+        if matched:
+            entry["converged"] = True
+            refine_log.append(entry)
+            _atomic_write_json(light_dir / "refine_log.json", refine_log)
+            print("[lighting] VLM reports the lighting matches — done")
+            stop_reason = "matched"
+            break
+
+        new_lights = refine.apply_deltas(lights, refine.damp_deltas(deltas, damp))
+        if json.dumps(new_lights, sort_keys=True) == json.dumps(lights, sort_keys=True):
+            entry["converged"] = False
+            refine_log.append(entry)
+            _atomic_write_json(light_dir / "refine_log.json", refine_log)
+            print(f"[lighting] ⚠ VLM still reports brightness={brightness} tone={tone}, but the "
+                  f"lights cannot change any further (every requested change is at its cap)")
+            stop_reason = "capped"
+            break
+        lights = new_lights
         _atomic_write_json(light_dir / "lights.json", lights)
 
         new_preview = light_dir / f"render_lit_iter_{it}.png"
         render_lit.render(out_dir, lights, sources, new_preview)
         render_pyrender.render(out_dir, lights, sources,
                                light_dir / f"render_pyrender_iter_{it}.png")
-        refine_log.append({
-            "iteration": it,
-            "brightness_assessment": brightness,
-            "tone_assessment": tone,
-            "global_intensity_mult": g_mult,
-            "verdict": verdict,
-            "deltas": deltas,
-        })
+        refine_log.append(entry)
         _atomic_write_json(light_dir / "refine_log.json", refine_log)
-
         preview_path = new_preview
-        if "converged" in verdict:
-            print("[lighting] VLM reports convergence — stopping early")
+        if damp < 1.0 / 64:
+            print("[lighting] steps have shrunk below ~1% after repeated direction flips — "
+                  "matched as closely as the VLM can tell")
+            stop_reason = "resolution"
             break
-    else:
-        # Ran out of iterations with the VLM still asking for changes.  The old
-        # loop exited here silently and shipped a half-corrected rig, which is
-        # how pexels_2343465 finished: both iterations returned
-        # brightness=too_bright tone=too_cool verdict=closer, the counter hit 2,
-        # and the render went out still too bright and too cool.  A refinement
-        # loop that stops while its critic is still objecting has not refined
-        # anything — say so, and record it next to the result.
-        if refine_log:
-            _last = refine_log[-1]
-            print(f"[lighting] ⚠ DID NOT CONVERGE after {n_iterations} "
-                  f"iteration(s) — VLM still reports "
-                  f"brightness={_last.get('brightness_assessment')} "
-                  f"tone={_last.get('tone_assessment')} "
-                  f"(verdict={_last.get('verdict')!r}). The rig shipped here is "
-                  f"partially corrected; raise SCENEWEAVE_LIGHT_ITERS to give "
-                  f"the loop room to finish.")
-            _last["converged"] = False
-            _atomic_write_json(light_dir / "refine_log.json", refine_log)
+
+    if stop_reason == "budget" and refine_log:
+        _last = refine_log[-1]
+        print(f"[lighting] ⚠ DID NOT CONVERGE within SCENEWEAVE_LIGHT_ITERS={n_iterations} — "
+              f"VLM still reports brightness={_last.get('brightness_assessment')} "
+              f"tone={_last.get('tone_assessment')}; unset it to refine until matched.")
+        _last["converged"] = False
+        _atomic_write_json(light_dir / "refine_log.json", refine_log)
 
     # 6. Alias the last preview as render_lit.png
     if preview_path.exists():
@@ -208,6 +231,13 @@ def run(output_dir: str | Path, image_path: str | Path | None = None,
             print(f"[lighting] final preview → {final}")
         except Exception as e:
             print(f"[lighting] failed to alias final preview: {e}")
+
+    # 7. Match the FINAL Cycles render to the photo (exposure, white balance, per-light)
+    try:
+        from . import match_cycles
+        match_cycles.run(out_dir, image_path, sources)
+    except Exception as _me:
+        print(f"[light_match] skipped: {_me}")
 
     print(f"[lighting] done — outputs in {light_dir}")
     return light_dir

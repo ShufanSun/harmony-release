@@ -479,6 +479,11 @@ def _vlm_layout_round(placements, scene: Path, room_w, room_d, overlaps) -> int:
         # rotated pieces (e.g. a deep sectional) clip metres through a wall.
         _sz = o.get("size_m", {}) or {}
         _w = float(_sz.get("width_m", 0.4)); _d = float(_sz.get("depth_m", 0.4))
+        # width/depth are semantic; with the front on mesh-X the width is on
+        # mesh-Z — swap to raw local X/Z before combining with R
+        _lf = o.get("_local_front", [0, 0, -1])
+        if abs(float(_lf[0])) > abs(float(_lf[2])):
+            _w, _d = _d, _w
         _R = o.get("rotation_3x3")
         if _R is not None:
             _c = abs(float(_R[0][0])); _s = abs(float(_R[0][2]))
@@ -691,8 +696,10 @@ def _vlm_count_chairs(scene):
     len(detected_chairs) is unstable across runs. Returns an int (1..12) or None."""
     import base64, re
     from object_placement.vlm_backend import vlm_post
-    cand = (list(Path(scene).glob("rgb_*.jpeg")) + list(Path(scene).glob("*.jpeg"))
-            + list(Path(scene).glob("manhattan_reference.png")))
+    import os as _os
+    _env = _os.environ.get("SCENEWEAVE_REF_IMAGE")
+    cand = (([Path(_env)] if _env else []) + list(Path(scene).glob("rgb_*.jpeg"))
+            + list(Path(scene).glob("*.jpeg")) + [Path(scene) / f"{Path(scene).name}.png"])
     ref = next((r for r in cand if r.exists()), None)
     if ref is None:
         return None
@@ -891,8 +898,14 @@ def arrange_chair_group(placements, cam, scene: Path, room_w: float,
             R = np.asarray(table["rotation_3x3"], float)
             print(f"[chair_group] un-tilted table idx{table.get('index')}: "
                   f"yaw {np.degrees(yaw):.0f}° → {np.degrees(snapped):.0f}°")
-    hx = (abs(R[0, 0]) * tw + abs(R[0, 2]) * td) / 2.0   # world half-extent X
-    hz = (abs(R[2, 0]) * tw + abs(R[2, 2]) * td) / 2.0   # world half-extent Z
+    # size_m is semantic (width across the front).  When the mesh's front is
+    # its local X, the width lies on local Z — swap before rotating, or the
+    # table's long side comes out on the wrong world axis (living_room_01:
+    # chairs seated at the table ENDS instead of its long sides).
+    _lf_t = np.asarray(table.get("_local_front", [0, 0, 1]), float)
+    _mx, _mz = (td, tw) if abs(_lf_t[0]) > abs(_lf_t[2]) else (tw, td)
+    hx = (abs(R[0, 0]) * _mx + abs(R[0, 2]) * _mz) / 2.0   # world half-extent X
+    hz = (abs(R[2, 0]) * _mx + abs(R[2, 2]) * _mz) / 2.0   # world half-extent Z
 
     # ── recover dropped short-end chairs ─────────────────────────────────────
     # A rectangular dining table expects chairs on its SHORT ends too. The
@@ -1087,6 +1100,14 @@ def arrange_chair_group(placements, cam, scene: Path, room_w: float,
     # an occluded/merged 4th chair is filled rather than lost).
     _vn = _vlm_count_chairs(scene) if use_vlm else None
     if _vn and _vn != n and not is_round:
+        # The single count is unstable (living_room_01: 4, 3, 4 for a photo
+        # with 2 chairs).  Changing the detected set needs a second, agreeing read.
+        _vn2 = _vlm_count_chairs(scene)
+        if _vn2 != _vn:
+            print(f"[chair_group] VLM counts disagree ({_vn} vs {_vn2}) — keeping "
+                  f"the {n} detected chair(s)")
+            _vn = None
+    if _vn and _vn != n and not is_round:
         if _vn < n:
             chairs = sorted(chairs, key=lambda c: -_bbox_area(c))[:_vn]
             print(f"[chair_group] VLM ref-count {_vn} < detected {n} → trimmed to {_vn}")
@@ -1204,6 +1225,99 @@ def arrange_chair_group(placements, cam, scene: Path, room_w: float,
                 counts = _default_sides(n, long_is_z)
         else:
             counts = _default_sides(n, long_is_z)
+        _side_lists = None
+        _real = [c for c in chairs if not c.get("_cloned_for_count")]
+
+        def _photo_xz(c):
+            o = c.get("_photo_xz") or c.get("_mask_origin_xz")
+            if o is None:
+                o = [c["position_m"][0], c["position_m"][2]]
+            return [float(o[0]), float(o[1])]
+        if _real:
+            _side_lists = {k: [] for k in ("front", "back", "left", "right")}
+            for c in _real:
+                _o = _photo_xz(c)
+                _rx = (_o[0] - tc[0]) / max(hx, 1e-3)
+                _rz = (_o[1] - tc[1]) / max(hz, 1e-3)
+                _sd = (("right" if _rx > 0 else "left") if abs(_rx) >= abs(_rz)
+                       else ("front" if _rz > 0 else "back"))
+                _side_lists[_sd].append(c)
+            _others = [o for o in placements
+                       if o is not table and o not in chairs and "position_m" in o
+                       and not o.get("is_carpet") and not o.get("wall_mounted")]
+
+            def _blocked(side):
+                # slot centre for this side; blocked if outside the room or
+                # inside another piece's footprint (e.g. the sofa a table is
+                # pulled up to)
+                _g = CHAIR_TABLE_GAP + cd / 2.0
+                sx, sz = {"front": (tc[0], tc[1] + hz + _g), "back": (tc[0], tc[1] - hz - _g),
+                          "right": (tc[0] + hx + _g, tc[1]), "left": (tc[0] - hx - _g, tc[1])}[side]
+                if not (0.2 < sx < room_w - 0.2 and 0.2 < sz < room_d - 0.2):
+                    return True
+                for o in _others:
+                    _ab = _aabb(o)
+                    if _ab is not None and _ab[0] - 0.1 < sx < _ab[1] + 0.1 and _ab[2] - 0.1 < sz < _ab[3] + 0.1:
+                        return True
+                return False
+            _cap = {s_: (max(1, int((2.0 * (hx if s_ in ("front", "back") else hz)) // 0.55)))
+                    for s_ in _side_lists}
+            # Banquette: table pulled up to a sofa/bench → that side is the
+            # bench; chairs belong on the opposite LONG side (living_room_01:
+            # both chairs across from the sofa), overflow onto the ends.
+            _opp = {"left": "right", "right": "left", "front": "back", "back": "front"}
+            _bench_side = None
+            for o in _others:
+                _t = str(o.get("type", "")).lower()
+                if not any(k in _t for k in ("sofa", "couch", "loveseat", "sectional",
+                                             "bench", "banquette")):
+                    continue
+                _ab = _aabb(o)
+                if _ab is None:
+                    continue
+                _gl = (tc[0] - hx) - _ab[1]; _gr = _ab[0] - (tc[0] + hx)
+                _gb = (tc[1] - hz) - _ab[3]; _gf = _ab[2] - (tc[1] + hz)
+                _ovz = min(_ab[3], tc[1] + hz) - max(_ab[2], tc[1] - hz)
+                _ovx = min(_ab[1], tc[0] + hx) - max(_ab[0], tc[0] - hx)
+                for _s, _g, _ov in (("left", _gl, _ovz), ("right", _gr, _ovz),
+                                    ("back", _gb, _ovx), ("front", _gf, _ovx)):
+                    # gap may be slightly negative (table tucked over the seat),
+                    # but a large negative gap means the seat is on the OTHER side
+                    if -0.6 <= _g <= 0.8 and _ov > 0.3 and (_bench_side is None or abs(_g) < abs(_bench_side[1])):
+                        _bench_side = (_s, _g)
+            if _bench_side is not None:
+                _bs = _bench_side[0]; _cs = _opp[_bs]
+                _ends = [s_ for s_ in ("front", "back", "left", "right")
+                         if s_ not in (_bs, _cs) and not _blocked(s_)]
+                _pool = [c for s_ in _side_lists for c in _side_lists[s_]]
+                _pool.sort(key=lambda c: _photo_xz(c)[1 if _cs in ("left", "right") else 0])
+                _side_lists = {k: [] for k in _side_lists}
+                for c in _pool:
+                    _d = _cs if len(_side_lists[_cs]) < _cap[_cs] else next(
+                        (s_ for s_ in _ends if len(_side_lists[s_]) < _cap[s_]), _cs)
+                    _side_lists[_d].append(c)
+                _cap[_bs] = 0
+                print(f"[chair_group] banquette: {_bs} side is the seat (gap "
+                      f"{_bench_side[1]:.2f}m) → real chairs on {_cs}")
+                # clones may only go opposite the bench — never on the table's
+                # ends (living_room_01 run 8: a cloned chair at the near end
+                # that the photo doesn't have); a clone with no seat is dropped
+                _order = [_cs]
+            else:
+                _order = ["front", "back", "left", "right"]
+            for c in [c for c in chairs if c.get("_cloned_for_count")]:
+                _dest = next((s_ for s_ in _order
+                              if len(_side_lists[s_]) < _cap[s_] and not _blocked(s_)), None)
+                if _dest is None:
+                    chairs.remove(c)
+                    if c in placements:
+                        placements.remove(c)
+                    print(f"[chair_group] dropped clone idx{c.get('index')} — no free unblocked seat")
+                    continue
+                _side_lists[_dest].append(c)
+            n = len(chairs)
+            counts = {k: len(v) for k, v in _side_lists.items()}
+            print(f"[chair_group] photo-anchored sides {counts} (hx={hx:.2f} hz={hz:.2f})")
         # Scale chairs DOWN to fit the table when they're oversized for it: a
         # small table with 2 chairs per side otherwise looks crowded AND the
         # chairs overlap the rim, which makes the collision pass shove the table
@@ -1259,10 +1373,15 @@ def arrange_chair_group(placements, cam, scene: Path, room_w: float,
             # Tight packing: space chairs by their own width (+small gap), centred
             # on the side, capped so they stay within the table edge.
             pitch = min(cw + 0.06, (2.0 * half) / max(k, 1))
+            _lst = None
+            if _side_lists is not None:
+                _ax_i = 0 if spread_axis == "x" else 1
+                _lst = iter(sorted(_side_lists.get(side, []),
+                                   key=lambda c_: _photo_xz(c_)[_ax_i]))
             for j in range(k):
                 spread = centre + (j - (k - 1) / 2.0) * pitch
                 try:
-                    c = next(it)
+                    c = next(_lst if _lst is not None else it)
                 except StopIteration:
                     break
                 if fixed_axis == "z":

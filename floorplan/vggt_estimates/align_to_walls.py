@@ -2161,6 +2161,10 @@ def _align_floor_first(
     out["_floor_first_pitch_residual"] = round(float(final_pitch_d), 2)
     out["_floor_first_mesh_anchor_idx"] = int(mesh_anchor_idx)
     out["_floor_first_mesh_anchor_floor"] = mesh_anchor_floor.tolist()
+    # The VGGT box corner this calibration paired with mesh_anchor_floor. It can
+    # differ from align_camera's floor_w when the VLM corner hint swapped it to
+    # the sibling corner; the post-alignment pin must use this one.
+    out["_floor_first_vggt_anchor_floor"] = np.asarray(box_anchor_floor, dtype=np.float64).tolist()
     if final_ceil_dv is not None:
         out["_floor_first_ceil_dv_px"] = round(float(final_ceil_dv), 1)
     # Store the ceiling Y that the camera was actually calibrated for.
@@ -2283,6 +2287,7 @@ def _align_floor_first(
                             if k.startswith("_floor_first_"):
                                 fallback[k] = v
                         fallback["_floor_first_converged"] = False
+                        fallback["_floor_first_vlm_fallback"] = True
                         return fallback
                     return alt_out
                 print(f"[floor_first] primary anchor still wins "
@@ -2337,6 +2342,7 @@ def _align_floor_first(
                 if k.startswith("_floor_first_"):
                     fallback[k] = v
             fallback["_floor_first_converged"] = False
+            fallback["_floor_first_vlm_fallback"] = True
             return fallback
         print(f"[floor_first] SANITY FAIL resolved by alternate "
               f"(winner score={_win_score:.2f})")
@@ -2610,6 +2616,13 @@ def align_camera(
         # pre-rotation-time value in _saved_anchor_target_u/v.  _align_floor_first
         # may change hfov_deg (to VGGT's value), so the pre-saved target is in the
         # wrong pixel space.  Recomputing ensures the target and pin are consistent.
+        if cam.get("_floor_first_vlm_fallback"):
+            # floor_first rejected the VGGT anchor as untrustworthy and returned
+            # the VLM camera; pinning that camera to the same anchor would undo
+            # the fallback (bathroom: ~32 deg yaw onto the wrong corner).
+            print("[align] floor_first fell back to the VLM camera — "
+                  "skipping the post-alignment look_at pin")
+            _saved_mesh_anchor = None
         if _saved_mesh_anchor is not None:
             try:
                 _K_pin  = result["K"]
@@ -2620,7 +2633,10 @@ def align_camera(
                 _vfov_p = float(cam.get("vfov_deg", _hfov_p))
                 _fxr_p  = _W_p / (2.0 * np.tan(np.radians(_hfov_p / 2.0)))
                 _fyr_p  = _H_p / (2.0 * np.tan(np.radians(_vfov_p / 2.0)))
-                _fl_pin = _project_pt(floor_w, result["K"], result["R"], result["t"])
+                _vggt_anchor = cam.get("_floor_first_vggt_anchor_floor")
+                _floor_w_pin = (np.asarray(_vggt_anchor, dtype=np.float64)
+                                if _vggt_anchor is not None else floor_w)
+                _fl_pin = _project_pt(_floor_w_pin, result["K"], result["R"], result["t"])
                 if _fl_pin is None:
                     raise ValueError("floor_w behind VGGT camera")
                 _tgt_u = (float(_fl_pin[0]) - _cxv_p) * (_fxr_p / _fxv_p) + _W_p / 2.0

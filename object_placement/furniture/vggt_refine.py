@@ -179,6 +179,59 @@ def _apply_sim3(p: np.ndarray, s: float, R: np.ndarray, t: np.ndarray) -> np.nda
     return (s * p) @ R.T + t
 
 
+# ─── Object masks (room-shell pixels for depth scale) ───────────────────────
+
+_OBJ_MASK_CACHE: dict = {}
+
+
+def _object_union_mask(scene_dir: Path, shape: tuple[int, int], dilate: int = 12) -> np.ndarray:
+    """Union of the photo's furniture + wall-mounted segmentation masks (dilated),
+    i.e. the pixels that are NOT bare room shell.  Cached per scene/shape;
+    recomputed when the mask set changes."""
+    files = sorted(list((scene_dir / "furniture" / "segmented").glob("*_mask.png"))
+                   + list((scene_dir / "wall_mounted" / "segmented").glob("*_mask.png")))
+    key = (str(scene_dir), shape, len(files))
+    if key in _OBJ_MASK_CACHE:
+        return _OBJ_MASK_CACHE[key]
+    H, W = shape
+    m = np.zeros((H, W), bool)
+    for f in files:
+        try:
+            m |= np.array(Image.open(f).convert("L").resize((W, H), Image.NEAREST)) > 0
+        except Exception:
+            pass
+    if dilate > 0 and m.any():
+        from scipy.ndimage import binary_dilation
+        m = binary_dilation(m, iterations=dilate)
+    _OBJ_MASK_CACHE[key] = m
+    return m
+
+
+def _shell_depth_scale(ref_depth: np.ndarray, render_depth: np.ndarray,
+                       scene_dir: Path, extra_mask: np.ndarray | None = None
+                       ) -> tuple[float | None, int]:
+    """Median photo/render VGGT depth ratio on bare room-shell pixels.
+
+    Every VGGT run picks its own depth scale.  The photo and each per-object
+    render are separate runs, so their depths differ by a few to 15 percent
+    (measured on the living room: 0.99–1.10 per render) — and
+    render_diff_refine_placement used to difference them as if they shared
+    one scale, turning that into a fake object shift.  Both images show the
+    same room shell, so its pixels give the ratio."""
+    bg = ~_object_union_mask(scene_dir, ref_depth.shape)
+    if extra_mask is not None:
+        bg &= ~extra_mask
+    bg &= (ref_depth > 0) & (render_depth > 0) & np.isfinite(ref_depth) & np.isfinite(render_depth)
+    n = int(bg.sum())
+    if n < 0.02 * bg.size:
+        return None, n
+    r = ref_depth[bg].astype(np.float64) / render_depth[bg].astype(np.float64)
+    s = float(np.median(r))
+    if not (0.5 < s < 2.0):
+        return None, n
+    return s, n
+
+
 # ─── Public API ────────────────────────────────────────────────────────────────
 
 def _sample_walls_metric(walls_obj: Path, n_samples: int = 100_000) -> np.ndarray:
@@ -255,6 +308,13 @@ def compute_pseudo_to_metric_polyfit(scene_dir: Path | str,
     ys = ys.ravel(); xs = xs.ravel()
     pd_pix = pseudo_depth[ys, xs].astype(np.float64)
     valid_pd = (pd_pix > 0) & np.isfinite(pd_pix)
+    # Only bare room-shell pixels: a furniture pixel's VGGT depth is the
+    # object's, but the ray-cast gives the wall behind it, which pairs two
+    # different surfaces and bends the fit (bathroom R^2 = 0.45).
+    if os.environ.get("SCENEWEAVE_VGGT_SHELL_ONLY", "1") == "1":
+        _obj = _object_union_mask(scene_dir, pseudo_depth.shape)
+        if (~_obj).mean() > 0.05:
+            valid_pd &= ~_obj[ys, xs]
     ys, xs, pd_pix = ys[valid_pd], xs[valid_pd], pd_pix[valid_pd]
     if len(pd_pix) == 0:
         return None
@@ -875,6 +935,19 @@ def render_diff_refine_placement(
         rd = rd.resize((ref_depth.shape[1], ref_depth.shape[0]), _PI.NEAREST)
         render_depth = np.array(rd, dtype=np.float32)
 
+    # 2b. Put the render's VGGT depth on the photo's VGGT scale (shell pixels).
+    _rscale = None
+    if os.environ.get("SCENEWEAVE_VGGT_RENDER_SCALE", "1") == "1":
+        from scipy.ndimage import binary_dilation as _bd
+        _rscale, _nbg = _shell_depth_scale(ref_depth, render_depth, scene_dir,
+                                           extra_mask=_bd(mask, iterations=12))
+        if _rscale is not None:
+            render_depth = render_depth * _rscale
+            print(f"  [vggt_refine] render depth rescaled ×{_rscale:.3f} to the photo's "
+                  f"VGGT scale ({_nbg} shell px)")
+        else:
+            print(f"  [vggt_refine] render depth scale not measurable ({_nbg} shell px) — unscaled")
+
     # 3. Extract masked centroids in both clouds.
     # Per-pixel depth conversion: if a polynomial fit is available, convert
     # both depth maps from VGGT-pseudo to metric BEFORE unprojection.  This
@@ -978,6 +1051,7 @@ def render_diff_refine_placement(
     p.setdefault("_vggt_refine", {}).update({
         "status": "applied",
         "method": "render_diff",
+        "render_depth_scale":    _rscale,
         "mask_deviation_clipped": deviation_clipped,
         "render_path":           str(render_path),
         "ref_centroid_m":        ref_c.tolist(),

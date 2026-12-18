@@ -124,3 +124,46 @@ def run_sam2_only(output_dir: str | Path, domain: str) -> Path:
           f"{dom_dir}/segment_results.json")
     return dom_dir
 
+
+
+def unified_enabled() -> bool:
+    """Unified scene segmentation (one detection pass for every hierarchy level,
+    then per-level grouping) instead of one segmentation per stage.
+    SCENEWEAVE_UNIFIED_SEG=0 restores the per-stage path."""
+    return os.environ.get("SCENEWEAVE_UNIFIED_SEG", "1") != "0"
+
+
+def run_scene(output_dir: str | Path, image_path: str | Path,
+              no_verify: bool = False) -> Path:
+    """Segment the WHOLE scene at once and write every level's contract.
+
+    Stage 1 (LA env): la_scene_boxes.py — inventory, one detection pass over
+    the union vocabulary, cross-level dedup, numbered-box classification,
+    decoration supports → scene_segmentation/scene_boxes.json.
+    Stage 2 (SAM2 env): sam2_scene.py — one SAM2 pass, mutually exclusive
+    masks → {wall_mounted,furniture,decorations,ceiling}/segment_results.json.
+    """
+    output_dir = Path(output_dir).resolve()
+    image_path = Path(image_path).resolve()
+    scene_dir = output_dir / "scene_segmentation"
+    scene_dir.mkdir(parents=True, exist_ok=True)
+    boxes_json = scene_dir / "scene_boxes.json"
+    from scene_mode import is_outdoor
+    if is_outdoor(output_dir, image_path):
+        os.environ["SCENEWEAVE_SCENE_OUTDOOR"] = "1"     # read by the LA worker
+    else:
+        os.environ.pop("SCENEWEAVE_SCENE_OUTDOOR", None)
+    cmd1 = [_env_python(_LA_ENV), "la_scene_boxes.py",
+            "--image", str(image_path), "--out", str(boxes_json)]
+    if _LA_MODEL:
+        cmd1 += ["--model", _LA_MODEL]
+    if no_verify or os.environ.get("SCENEWEAVE_NO_SEGMENT_VERIFY") == "1":
+        cmd1.append("--no-verify")
+    _run(cmd1, cwd=_WORKERS_DIR)
+    cmd2 = [_env_python(_SAM2_ENV), "sam2_scene.py", "--boxes", str(boxes_json),
+            "--sam-type", _SAM2_TYPE, "--output-dir", str(output_dir)]
+    if no_verify or os.environ.get("SCENEWEAVE_NO_SEGMENT_VERIFY") == "1":
+        cmd2.append("--no-verify")
+    _run(cmd2, cwd=_WORKERS_DIR)
+    print(f"[la-sam2] unified scene segmentation → {scene_dir}")
+    return scene_dir

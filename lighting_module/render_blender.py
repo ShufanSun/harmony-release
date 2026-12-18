@@ -176,6 +176,22 @@ def render(out_dir: str | Path, sources: list[dict] | None = None,
     # only furniture+decorations (no shell) and can be a stale intermediate, so
     # it renders objects floating in a grey void.
     scene_glb = out / "scene_full.glb"
+    # The lighting stage runs BEFORE assemble_scene, so on a --rerun-dir resume
+    # scene_full.glb is the PREVIOUS run's scene: living_room_01's re-placed
+    # furniture rendered with the old layout. Use it only if it is newer than
+    # every placement that feeds it; otherwise fall back to this run's scene.
+    if scene_glb.exists():
+        _feeds = [out / "furniture" / "furniture_placements.json",
+                  out / "decorations" / "placements" / "decoration_placements.json",
+                  out / "decorations" / "placements" / "scene_with_decoration.glb",
+                  out / "furniture" / "scene_with_furniture.glb"]
+        _newest = max((f.stat().st_mtime for f in _feeds if f.exists()), default=0.0)
+        print(f"[blender] scene_full.glb mtime={scene_glb.stat().st_mtime:.0f} "
+              f"newest feed mtime={_newest:.0f}")
+        if scene_glb.stat().st_mtime < _newest:
+            print(f"[blender] scene_full.glb is older than this run's placements "
+                  f"(stale from a previous run) — not using it")
+            scene_glb = out / "__stale_scene_full__"
     if not scene_glb.exists():
         scene_glb = out / "decorations" / "placements" / "scene_with_decoration.glb"
     if not scene_glb.exists():
@@ -198,6 +214,9 @@ def render(out_dir: str | Path, sources: list[dict] | None = None,
             pt_by_id = {p.get("id"): p for p in L.get("point_lights", [])}
             ambient = L.get("ambient")
             base_dim = float(L.get("base_dim", 0.5))
+            if not exposure and L.get("exposure_ev"):
+                exposure = float(L["exposure_ev"])          # from match_cycles
+                print(f"[blender] exposure {exposure:+.2f} EV (matched to the photo)")
         except Exception:
             pass
 
@@ -291,6 +310,9 @@ def render(out_dir: str | Path, sources: list[dict] | None = None,
                 _bake_carpet(str(out))
         except Exception as _e:
             print(f"[blender] carpet auto-bake skipped: {_e}")
+    _bd = out / "background" / "backdrop.glb"     # outdoor buildings (not yet assembled)
+    if _bd.exists() and Path(scene_glb).name != "scene_full.glb":
+        extra.append({"glb": str(_bd), "position_m": [0.0, 0.0, 0.0], "scale": [1, 1, 1]})
     if carpet_glb.exists():
         extra.append({"glb": str(carpet_glb),
                       "position_m": [0.0, 0.0, 0.0], "scale": [1, 1, 1]})
@@ -388,6 +410,30 @@ def render(out_dir: str | Path, sources: list[dict] | None = None,
         "emissive_scale": float(os.environ.get("SCENEWEAVE_EMISSIVE_SCALE", 1.0)),
         "output_png": str(output_path or (ldir / "render_blender.png")),
     }
+    # outdoor mode: open sky (Nishita) + a sun instead of a closed room's ambient
+    try:
+        from scene_mode import is_outdoor
+        if is_outdoor(out):
+            import numpy as _np
+            f = _np.array(cam["look_at_m"], float) - _np.array(cam["position_m"], float)
+            f[1] = 0.0; f /= (_np.linalg.norm(f) + 1e-9)
+            r = _np.cross(f, [0.0, 1.0, 0.0])
+            el = _np.radians(float(os.environ.get("SCENEWEAVE_SUN_ELEV", "40")))
+            # sun behind-right of the camera by default (front-lit, soft side shadows)
+            h = -0.5 * f + 0.85 * r; h /= _np.linalg.norm(h)
+            to_sun = _np.cos(el) * h + _np.array([0.0, _np.sin(el), 0.0])
+            _hd = os.environ.get("SCENEWEAVE_HDRI", "courtyard.exr")
+            if not os.path.isabs(_hd):    # Blender's bundled studio-light HDRIs
+                _bb = Path(_find_blender()).parent
+                _hd = next((str(p) for p in _bb.glob(f"*/datafiles/studiolights/world/{_hd}")), "")
+            cfg["outdoor"] = {"hdri": _hd,
+                              "hdri_strength": float(os.environ.get("SCENEWEAVE_HDRI_STRENGTH", "1.0")),
+                              "to_sun_m": to_sun.tolist(),
+                              "sun_strength": float(os.environ.get("SCENEWEAVE_SUN_STRENGTH", "3.0")),
+                              "sky_strength": float(os.environ.get("SCENEWEAVE_SKY_STRENGTH", "0.6"))}
+            print(f"[blender] outdoor scene — sky + sun (to-sun {to_sun.round(2).tolist()})")
+    except Exception as _oe:
+        print(f"[blender] outdoor sky setup skipped: {_oe}")
     cfg_path = ldir / "_blender_cfg.json"
     cfg_path.write_text(json.dumps(cfg, indent=2))
 

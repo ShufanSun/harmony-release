@@ -260,6 +260,13 @@ def refine_ceiling_to_vggt_target(output_dir: str | Path, verbose: bool = True) 
         return False
 
     cam = json.loads(cam_p.read_text())
+    if cam.get("_floor_first_vlm_fallback"):
+        # The VGGT anchors were rejected and the VLM camera kept; solving the
+        # ceiling from those anchors would reintroduce the rejected geometry.
+        if verbose:
+            print(f"[ceil_refine] VGGT calibration fell back to the VLM camera — "
+                  f"keeping the VLM ceiling height")
+        return False
     floor_target = cam.get("_floor_anchor_px")
     ceil_target  = cam.get("_ceil_anchor_px")
     if not floor_target or not ceil_target:
@@ -408,6 +415,13 @@ def refine_ceiling_to_vggt_target(output_dir: str | Path, verbose: bool = True) 
         if verbose:
             print(f"[ceil_refine] computed ceiling_h={h_new:.3f}m out of range "
                   f"[1.5, 4.5] — skipping (probably bad anchor)")
+        return False
+    # A ceiling at or below the camera is impossible for an indoor photo: the
+    # solve has locked onto the horizon (bathroom: 2.8 -> 1.60 m = camera height).
+    if h_new < float(pos[1]) + 0.3:
+        if verbose:
+            print(f"[ceil_refine] computed ceiling_h={h_new:.3f}m is not above the "
+                  f"camera (y={float(pos[1]):.3f}m) — skipping (bad anchor)")
         return False
     if abs(h_new - h_old) < 0.01:
         if verbose:

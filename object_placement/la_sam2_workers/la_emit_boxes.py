@@ -48,6 +48,11 @@ def _iou(a, b):
     return inter / max(ua, 1)
 
 
+# Longest side of a tile crop sent to the detector (boxes come back normalised,
+# so downsizing is free and keeps large photos within GPU memory).
+_TILE_MAX_SIDE = 1400.0
+
+
 def _dedup_boxes(boxes, iou_thr=0.6):
     """Collapse near-duplicate detections (e.g. the same pillow matched by both
     'throw pillow' and 'throw pillows') — keep the first of each overlap group."""
@@ -57,6 +62,128 @@ def _dedup_boxes(boxes, iou_thr=0.6):
             continue
         kept.append(b)
     return kept
+
+
+def _dedup_groups(boxes, iou_thr=0.7):
+    """Like _dedup_boxes, but remember every label that hit the kept box.
+
+    The detector names one object under several query types (a dining table
+    comes back as 'coffee table', 'dining table' AND 'table'). Keeping only the
+    first label lets query-list order pick the name, and the VLM verify then
+    rejects a real object for being the wrong KIND (living_room_01 lost its
+    dining table as a 'coffee table'). Returns the kept boxes, each with an
+    'alt_labels' list (most specific first) for verify to try in turn."""
+    kept = []
+    for b in boxes:
+        hit = next((k for k in kept if _iou(b["box_px"], k["box_px"]) > iou_thr), None)
+        if hit is None:
+            kept.append(dict(b, alt_labels=[b["label"]]))
+        elif b["label"] not in hit["alt_labels"]:
+            hit["alt_labels"].append(b["label"])
+    for k in kept:
+        # more words = more specific ('dining table' before 'table'); stable
+        k["alt_labels"].sort(key=lambda s: -len(str(s).split()))
+    return kept
+
+
+def _tile_pass(worker, img, types, boxes, temperature):
+    """Furniture tile pass (see the comment block above its call site):
+    re-detect on overlapping left/centre/right crops, drop give-up boxes and
+    containers, split side-by-side pairs. Returns the new box list."""
+    w, h = img.size
+    _W, _H = w, h
+    _n0 = len(boxes)
+    boxes = [b for b in boxes if (b["box_px"][2] - b["box_px"][0]) <= 0.8 * _W]
+    _giveup = _n0 - len(boxes)
+    _extra = []
+    # wide overlaps: any piece narrower than ~25% of the frame lies whole
+    # inside at least one crop (living_room_08's 2nd coffee table started
+    # exactly on a 0.6W cut and was lost)
+    for _tn, _x0, _x1 in (("left", 0, int(0.45 * _W)),
+                          ("centre", int(0.2 * _W), int(0.8 * _W)),
+                          ("right", int(0.55 * _W), _W)):
+        _crop = img.crop((_x0, 0, _x1, _H))
+        _cw = _x1 - _x0
+        # Box coords come back normalised (0-1000), so the crop can be
+        # downsized freely — office8 (3000x2250) ran the GPU out of memory
+        # on full-resolution crops and the whole tile pass was skipped.
+        _f = _TILE_MAX_SIDE / max(_crop.size)
+        if _f < 1.0:
+            _crop = _crop.resize((max(1, int(_crop.size[0] * _f)),
+                                  max(1, int(_crop.size[1] * _f))), Image.LANCZOS)
+        try:
+            _ans = worker.detect(_crop, types, generation_mode="hybrid",
+                                 temperature=temperature, verbose=False)["answer"]
+            _tb, _ = L._parse_labeled_boxes(_ans, _cw, _H)
+        except Exception as _e:
+            print(f"[la-boxes:tiles] {_tn} failed: {_e}")
+            continue
+        for _b in _tb:
+            _bx = list(_b["box_px"])
+            if (_bx[2] - _bx[0]) > 0.8 * _cw:
+                continue
+            if (_x0 > 0 and _bx[0] <= 3) or (_x1 < _W and _bx[2] >= _cw - 3):
+                continue
+            _extra.append(dict(_b, box_px=[_bx[0] + _x0, _bx[1], _bx[2] + _x0, _bx[3]]))
+    boxes = boxes + _extra
+
+    def _area(b):
+        return max(1, b[2] - b[0]) * max(1, b[3] - b[1])
+
+    def _inside(s, g):
+        ix = max(0, min(s[2], g[2]) - max(s[0], g[0]))
+        iy = max(0, min(s[3], g[3]) - max(s[1], g[1]))
+        return ix * iy / _area(s)
+    _drop = set()
+    for i, g in enumerate(boxes):
+        G = g["box_px"]
+        # Same-label boxes inside G are tile fragments of G itself (the
+        # sofa's crop detections), not other pieces — they never make G
+        # a container (living_room_08 lost its sofa that way).
+        subs = [s["box_px"] for j, s in enumerate(boxes)
+                if j != i and _area(s["box_px"]) * 1.5 <= _area(G)
+                and s.get("label") != g.get("label")
+                and "#" not in str(s.get("label", ""))
+                and _inside(s["box_px"], G) >= 0.8]
+        def _tiou(a, c):
+            _i = _inside(a, c) * _area(a)
+            return _i / max(1, _area(a) + _area(c) - _i)
+        if any(_tiou(a, c) < 0.3 for k, a in enumerate(subs) for c in subs[k + 1:]):
+            _drop.add(i)
+    # Split: a box holding ONE same-label piece flush with its left or
+    # right side, and at least 1.6x wider, is two side-by-side pieces the
+    # detector boxed together (living_room_08: the nesting coffee tables
+    # [501..1095] vs the left one [501..774] found alone) — the remainder
+    # becomes the second piece; SAM2 refines its outline.
+    _split = []
+    for i, g in enumerate(boxes):
+        if i in _drop:
+            continue
+        G = g["box_px"]; gw = G[2] - G[0]
+        for j, a in enumerate(boxes):
+            A = a["box_px"]
+            if (j == i or a.get("label") != g.get("label")
+                    or _inside(A, G) < 0.8 or (A[2] - A[0]) * 1.6 > gw):
+                continue
+            if abs(A[0] - G[0]) <= 0.03 * gw:
+                nb = [A[2], G[1], G[2], G[3]]
+            elif abs(A[2] - G[2]) <= 0.03 * gw:
+                nb = [G[0], G[1], A[0], G[3]]
+            else:
+                continue
+            _drop.add(i)
+            _split.append(dict(g, box_px=nb))
+            print(f"[la-boxes:tiles] split {g['label']!r} {G} → {A} + {nb}")
+            break
+    boxes = boxes + _split
+    if _drop:
+        for i in sorted(_drop):
+            print(f"[la-boxes:tiles] drop container {boxes[i]['label']!r} {boxes[i]['box_px']} "
+                  f"(holds 2+ separately found pieces)")
+        boxes = [b for i, b in enumerate(boxes) if i not in _drop]
+    print(f"[la-boxes:tiles] +{len(_extra)} tile boxes, -{_giveup} give-up boxes, "
+          f"-{len(_drop)} containers → {len(boxes)}")
+    return boxes
 
 
 def _base_overlap(inner, outer):
@@ -205,6 +332,53 @@ def main():
                                temperature=args.temperature, verbose=False)["answer"]
     boxes, absent = L._parse_labeled_boxes(answer, w, h)
     print(f"[la-boxes] located {len(boxes)}; absent {absent or '—'}")
+
+    # ── Re-ask types the detector skipped silently ─────────────────────────
+    # With a long type list LocateAnything answers only some of the queried
+    # types: the rest get neither a box nor an explicit "absent".  The desk
+    # scene asked for 19 furniture types and got back a stool, two "end
+    # tables" and 6 absents — bookcase, cabinet and desk were never answered,
+    # so the bookshelf and the cabinet (and every decoration on them) were
+    # lost with no trace.  Ask each unanswered type on its own.
+    if (not is_decor and not os.environ.get("SCENEWEAVE_LA_OPEN_DETECT")
+            and os.environ.get("SCENEWEAVE_LA_REQUERY", "1") == "1"):
+        def _norm(s):
+            return re.sub(r"[^a-z0-9]+", " ", str(s).lower()).strip()
+        _ans = {_norm(b["label"]) for b in boxes} | {_norm(a) for a in absent}
+        _unans = [t for t in types
+                  if not any(_norm(t) == a or _norm(t) in a or (a and a in _norm(t))
+                             for a in _ans)]
+        if _unans:
+            print(f"[la-boxes:{args.domain}] unanswered types {_unans} — re-asking one at a time")
+            for t in _unans:
+                try:
+                    _a1 = worker.detect(det_img, [t], generation_mode="hybrid",
+                                        temperature=args.temperature, verbose=False)["answer"]
+                    _b1, _abs1 = L._parse_labeled_boxes(_a1, w, h)
+                except Exception as _e:
+                    print(f"[la-boxes:requery] {t!r} failed: {_e}")
+                    continue
+                for _b in _b1:
+                    _b["label"] = _b["label"] or t
+                boxes += _b1
+                absent += [a for a in _abs1 if a not in absent]
+                print(f"[la-boxes:requery] {t!r}: {len(_b1)} box(es)"
+                      f"{' ' + str([b['box_px'] for b in _b1]) if _b1 else ''}")
+
+    # ── Tile pass (furniture) ────────────────────────────────────────────
+    # LA returns ONE box per queried type, and when it cannot single out a
+    # small or frame-clipped piece it "gives up" with a box spanning the whole
+    # floor.  living_room_08: chair/stool/side table/cabinet/... all came back
+    # as [0,549,1296,967]; dedup merged them, verify (rightly) rejected that
+    # box, and the side table + both rattan pieces vanished.  The two nesting
+    # coffee tables came back as ONE box.  Re-asking on overlapping left /
+    # centre / right crops finds each of those separately.  Boxes cut by a
+    # crop's INNER edge are discarded (the other crops cover them); give-up
+    # boxes (>80% of the frame / crop width) are dropped; a box that merely
+    # contains two separately-found pieces is dropped in favour of them.
+    if (not is_decor and args.domain == "furniture"
+            and os.environ.get("SCENEWEAVE_LA_TILES", "1") == "1"):
+        boxes = _tile_pass(worker, img, types, boxes, args.temperature)
 
     if is_decor:
         # ── Reconcile labels against what was actually REQUESTED ──────────
@@ -386,7 +560,7 @@ def main():
         # to reject them.  So bound it rather than guess: keep the names the
         # analysis actually ASKED for first, then fill the remaining budget
         # with discovered items (largest first, as a crude salience proxy).
-        _MAX = int(__import__("os").environ.get("SCENEWEAVE_DECO_MAX", "12"))
+        _MAX = int(__import__("os").environ.get("SCENEWEAVE_DECO_MAX", "0")) or 10 ** 9   # 0 = no cap
         if len(segs) > _MAX:
             _reqset = {t.lower().strip() for t in types}
             def _area(s):
@@ -431,7 +605,7 @@ def main():
     # boxes ⇒ the same thing ⇒ keep one (the first / most-canonical label) so we
     # don't place duplicate objects. Distinct furniture rarely exceeds this IoU.
     n_before = len(boxes)
-    boxes = _dedup_boxes(boxes, iou_thr=0.7)
+    boxes = _dedup_groups(boxes, iou_thr=0.7)
     if len(boxes) != n_before:
         print(f"[la-boxes:{args.domain}] deduped {n_before} → {len(boxes)} "
               f"boxes (same-object synonyms)")
@@ -465,8 +639,17 @@ def main():
         if args.no_verify:
             verdict, keep = "SKIP", True
         else:
-            keep, verdict = L._verify(image_np, b["box_px"], b["label"], args.domain)
-        print(f"   {b['label']:22s} {verdict:14s} {'keep' if keep else 'DROP'}")
+            # Try every label the detector gave this box; the first one the
+            # VLM confirms becomes its name (see _dedup_groups).
+            for _lab in (b.get("alt_labels") or [b["label"]]):
+                keep, verdict = L._verify(image_np, b["box_px"], _lab, args.domain)
+                if len(b.get("alt_labels") or []) > 1:
+                    print(f"     try {_lab!r}: {verdict}")
+                if keep:
+                    b["label"] = _lab
+                    break
+        print(f"   {b['label']:22s} {verdict:14s} {'keep' if keep else 'DROP'}"
+              + (f"   (labels {b['alt_labels']})" if len(b.get('alt_labels') or []) > 1 else ""))
         if keep:
             segs.append({"index": len(segs), "label": b["label"],
                          "type": L._canon_type(b["label"]),

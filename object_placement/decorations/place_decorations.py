@@ -21,6 +21,7 @@ Usage:
 """
 
 from __future__ import annotations
+import os
 
 import argparse
 import base64
@@ -1425,9 +1426,12 @@ def _vlm_select_furniture(
             f"all instances on the SAME surface, you may pick a used surface."
         )
 
-    if ref_photo is not None and box_px is not None:
-        # Two-image mode: highlight on reference photo + labeled render
-        ref_highlighted = _highlight_bbox(ref_photo, box_px, scale=bbox_scale)
+    if ref_photo is not None:
+        # Two-image mode: highlight on reference photo + labeled render.
+        # (box_px=None means the caller already drew the mask on ref_photo; before
+        # 12-18 that case silently fell to the render-only prompt.)
+        ref_highlighted = (_highlight_bbox(ref_photo, box_px, scale=bbox_scale)
+                           if box_px is not None else ref_photo)
         content: list[dict] = [
             {"type": "text",
              "text": _SELECT_FURN_PROMPT.format(phrase=phrase, furn_list=furn_desc)},
@@ -1826,6 +1830,16 @@ def _compute_scale(glb_path: Path, real_size: dict) -> tuple[float, dict]:
         scale = min(scale, max_w / nw)
     if max_d and nd > 1e-6:
         scale = min(scale, max_d / nd)
+
+    # Height-anchoring explodes on a flat or degenerate mesh (a plate whose native
+    # height is 1% of its width became an 11 m slab).  No axis may exceed 2x the
+    # VLM's estimate for that axis, or 2x the largest estimate when it gave none.
+    _tw = float(real_size.get("width", 0) or 0); _td = float(real_size.get("depth", 0) or 0)
+    _big = max(_tw, rh, _td)
+    for _n, _t in ((nw, _tw), (nd, _td), (nh, rh)):
+        _cap = 2.0 * (_t if _t > 0 else _big)
+        if _n > 1e-6 and _n * scale > _cap:
+            scale = _cap / _n
 
     size_m = {
         "width_m":  float(nw * scale),
@@ -2872,6 +2886,135 @@ def _push_to_visible_face_against_back(
     return _fallback_world
 
 
+_VGGT_REL_CACHE: dict = {}
+
+
+def _vggt_relative_local(out_dir: Path, furn: dict, deco_mask_file: "str | None"):
+    """Where the decoration sits on its furniture IN THE PHOTO, as a fraction of the
+    furniture's top, mapped onto OUR placed furniture -> local (cx, cz) metres.
+
+    12-18 (user): once we know which furniture a decoration is on, keep its relative
+    position on that furniture.  The older back-projection casts the photo pixel onto
+    OUR furniture, so any offset in the furniture placement drags the decoration off
+    (pizza box at the table edge, frames at the side table's front).  Here both the
+    decoration's base and the furniture's top come from the photo's own VGGT points, so
+    the furniture placement error cancels.  SCENEWEAVE_DECO_VGGT_REL=0 turns it off."""
+    if os.environ.get("SCENEWEAVE_DECO_VGGT_REL", "1") == "0" or not deco_mask_file:
+        return None
+    try:
+        from floorplan import scale_fusion as _SF
+        key = str(out_dir)
+        if key not in _VGGT_REL_CACHE:
+            cam = json.loads((out_dir / "camera_vggt.json").read_text())
+            lo, hi = _SF._mesh_bounds(out_dir / "walls.obj")
+            fsegs = {int(x["index"]): x for x in json.loads(
+                (out_dir / "furniture" / "segment_results.json").read_text()).get("segments", [])}
+            allm = None
+            for x in fsegs.values():
+                mp = out_dir / "furniture" / "segmented" / x.get("mask_file", "")
+                if x.get("mask_file") and mp.exists():
+                    m = np.array(Image.open(mp).convert("L")) > 0
+                    allm = m if allm is None else (allm | m) if allm.shape == m.shape else allm
+            P, _k, (H, W) = _SF._vggt_points_in_room(out_dir, cam, lo, hi, allm)
+            # every decoration's pixels: kept off the furniture top they stand on
+            dall = np.zeros((H, W), bool)
+            for mp in (out_dir / "decorations" / "segmented").glob("*_mask.png"):
+                dall |= np.array(Image.open(mp).convert("L").resize((W, H), Image.NEAREST)) > 0
+            _VGGT_REL_CACHE[key] = (P, H, W, fsegs, float(lo[1]), dall,
+                                    np.array(cam["position_m"], float))
+        P, H, W, fsegs, floor_y, dall, cam_p = _VGGT_REL_CACHE[key]
+        fs = fsegs.get(int(furn.get("index", -99)))
+        if fs is None:
+            return None
+        dm = out_dir / "decorations" / "segmented" / deco_mask_file
+        if fs is None or not fs.get("mask_file") or not dm.exists():
+            return None
+
+        def _mask(path):
+            return np.array(Image.open(path).convert("L").resize((W, H), Image.NEAREST)) > 0
+        fm = _mask(out_dir / "furniture" / "segmented" / fs["mask_file"])
+        dmask = _mask(dm)
+        fp = P[fm & ~dmask & ~dall]; fp = fp[np.isfinite(fp).all(1)]
+        if len(fp) < 200:
+            return None
+        y = fp[:, 1] - floor_y; top = float(np.percentile(y, 95))
+        tp = fp[y > top - max(0.04, 0.08 * top)]          # the furniture's top surface
+        ys, xs = np.where(dmask)
+        if len(xs) < 20:
+            return None
+        rows = ys >= np.percentile(ys, 85)                 # the decoration's base
+        bp = P[ys[rows], xs[rows]]; bp = bp[np.isfinite(bp).all(1)]
+        if len(tp) < 100 or len(bp) < 5:
+            return None
+        base = np.median(bp, 0)
+        if abs((base[1] - floor_y) - top) > 0.25:           # not on the top (a shelf inside?)
+            print(f"    [vggt_rel] base {base[1]-floor_y:.2f} m vs top {top:.2f} m — not on the top, skipped")
+            return None
+        R = _rot_matrix(furn)
+        # furniture cut off by the photo edge: its visible top is only part of it, so
+        # measure from the edge FARTHER from the camera (always in view) in metres
+        bx = fs.get("box_px") or [0, 0, 0, 0]
+        iw = int(fs.get("image_w", 0) or 0) or Image.open(out_dir / "furniture" / "segmented" / fs["mask_file"]).size[0]
+        ih = int(fs.get("image_h", 0) or 0) or Image.open(out_dir / "furniture" / "segmented" / fs["mask_file"]).size[1]
+        clipped = bx[0] <= 2 or bx[1] <= 2 or bx[2] >= iw - 2 or bx[3] >= ih - 2
+        c_o = np.array(furn["position_m"], float)
+        out, info = [], []
+        for col, L in ((0, float(furn["size_m"]["width_m"])), (2, float(furn["size_m"]["depth_m"]))):
+            a = R[:, col]; t = float(base @ a)
+            e0, e1 = np.percentile(tp @ a, [2, 98])
+            if e1 - e0 < 0.05:
+                return None
+            if not clipped:
+                f = float(np.clip((t - e0) / (e1 - e0), 0.05, 0.95))
+                loc = (f - 0.5) * L; info.append(f"{f:.2f}")
+            else:
+                cpos = float(cam_p @ a)
+                far = e0 if abs(e0 - cpos) > abs(e1 - cpos) else e1
+                ours = [float(c_o @ a) - L / 2, float(c_o @ a) + L / 2]
+                our_far = ours[0] if abs(ours[0] - cpos) > abs(ours[1] - cpos) else ours[1]
+                loc = (our_far - float(c_o @ a)) + (t - far)
+                loc = float(np.clip(loc, -0.45 * L, 0.45 * L)); info.append(f"{t-far:+.2f}m from far edge")
+            out.append(loc)
+        cx, cz = out
+        print(f"    [vggt_rel] on [{furn.get('index')}]{' (cut off: far-edge anchored)' if clipped else ''} "
+              f"x {info[0]}, z {info[1]} → local ({cx:+.3f}, {cz:+.3f}) m")
+        return cx, cz
+    except Exception as _e:
+        print(f"    [vggt_rel] failed: {_e}")
+        return None
+
+
+def _vggt_deco_height(out_dir: Path, deco_mask_file: "str | None") -> "float | None":
+    """Real height of a decoration from the photo's own 3D points (top - base of its
+    mask), independent of where we placed it.  12-18: the TV was grown x1.29 by the
+    silhouette fit because it sat deeper than in the photo (a farther object looks
+    smaller, so the fit enlarged it to 1.49 m).  None if unavailable."""
+    if os.environ.get("SCENEWEAVE_DECO_VGGT_SIZE", "1") == "0" or not deco_mask_file:
+        return None
+    try:
+        if str(out_dir) not in _VGGT_REL_CACHE:
+            _vggt_relative_local(out_dir, {"index": -10**6}, deco_mask_file)   # fills the cache
+        P, H, W = _VGGT_REL_CACHE[str(out_dir)][:3]
+        dm = out_dir / "decorations" / "segmented" / deco_mask_file
+        m = np.array(Image.open(dm).convert("L").resize((W, H), Image.NEAREST)) > 0
+        ys, xs = np.where(m)
+        if len(xs) < 30 or ys.max() >= H - 2 or ys.min() <= 1:      # cut off: no full height
+            return None
+        import cv2 as _cv2
+        me = _cv2.erode(m.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0   # edge pixels mix in the background
+        pts = P[me]; pts = pts[np.isfinite(pts).all(1)]
+        if len(pts) < 30:
+            return None
+        # robust vertical extent: points near the mask's top and bottom ROWS (not
+        # the y-extremes of all points, which background bleed inflates)
+        yy = np.where(me)[0][np.isfinite(P[me]).all(1)]
+        top = pts[yy <= np.percentile(yy, 8)][:, 1]; bot = pts[yy >= np.percentile(yy, 92)][:, 1]
+        h = float(np.median(top) - np.median(bot))
+        return h if 0.10 <= h < 3.0 else None   # below 10 cm the depth noise dominates
+    except Exception:
+        return None
+
+
 def _bbox_to_table_local(
     furn: dict,
     box_px: "list[int] | None",
@@ -3784,6 +3927,29 @@ def run(output_dir: str | Path, first_only: bool = False, animate: bool = False,
     with open(furn_path) as f:
         furn_list: list[dict] = json.load(f)
 
+    # Decoration code reads size_m["width_m"] as the extent along the furniture's LOCAL
+    # X and depth_m along LOCAL Z.  Furniture placement names the long side width_m
+    # whatever axis it lies on, so for a mesh long along its local Z (the living room's
+    # TV cabinet: front = local -X) every on-top clamp squeezed decorations to ±13 cm of
+    # the middle of a 1.8 m cabinet, and the photo-relative position was measured
+    # across its thickness (12-18).  Re-pair them with the mesh's own local extents.
+    for _f in furn_list:
+        try:
+            _sm = _f.get("size_m") or {}
+            _w, _d = float(_sm.get("width_m", 0)), float(_sm.get("depth_m", 0))
+            if not _f.get("glb_path") or _w <= 0 or _d <= 0 or _f.get("is_carpet"):
+                continue
+            import trimesh as _tm
+            _m = _tm.load(str(_f["glb_path"]), force="mesh")
+            _ext = _m.extents
+            if (_ext[0] < _ext[2]) != (_w < _d) and abs(_w - _d) > 0.05:
+                _f["size_m"] = {**_sm, "width_m": _d, "depth_m": _w}
+                print(f"[place_decorations] furniture [{_f.get('index')}] {_f.get('type')}: "
+                      f"long side lies on local Z — size_m width/depth paired to local X/Z "
+                      f"({_d:.2f} × {_w:.2f} m)")
+        except Exception as _se:
+            print(f"[place_decorations] size_m axis check skipped for [{_f.get('index')}]: {_se}")
+
     # ── Resolve duplicate furniture indices ─────────────────────────────────
     # When placement_analysis has multiple instances at the same `index`
     # (e.g. two sofas idx=1, one per wall), the existing dict-by-index
@@ -3909,8 +4075,13 @@ def run(output_dir: str | Path, first_only: bool = False, animate: bool = False,
 
     # Load reference photo for two-image VLM select_furn
     _ref_photo: Image.Image | None = None
-    for _cand in [out_dir / "manhattan_reference.png", out_dir / "reference.jpg",
-                  out_dir / "reference.png", out_dir / "input.jpg"]:
+    # 12-18: manhattan_reference.png is the wall-alignment line diagram (blank
+    # background + box + anchors), NOT the photo, so every decoration VLM check was
+    # judging against a line drawing.  Use the real input photo.
+    _env_ref = os.environ.get("SCENEWEAVE_REF_IMAGE")
+    for _cand in ([Path(_env_ref)] if _env_ref else []) + [
+                  out_dir / f"{out_dir.name}.png", out_dir / f"{out_dir.name}.jpg",
+                  out_dir / "reference.jpg", out_dir / "reference.png", out_dir / "input.jpg"]:
         if _cand.exists():
             _ref_photo = _PILImg.open(_cand).convert("RGB")
             print(f"  [ref_photo] loaded {_cand.name} ({_ref_photo.width}×{_ref_photo.height})")
@@ -4940,12 +5111,15 @@ def run(output_dir: str | Path, first_only: bool = False, animate: bool = False,
             # reliably distinguishes multiple objects on the same table where
             # the earlier px/py-only projection clamped everything to one side.
             _cx_hint = _cz_hint = None
-            _local_xz = _bbox_to_table_local(
-                furn, box_px, camera,
-                img_w=int(_orig_ref_w),
-                img_h=int(_orig_ref_h),
-                out_dir=out_dir,
-            )
+            _local_xz = _vggt_relative_local(out_dir, furn, seg.get("mask_file"))
+            _vggt_rel_used = _local_xz is not None
+            if _local_xz is None:
+                _local_xz = _bbox_to_table_local(
+                    furn, box_px, camera,
+                    img_w=int(_orig_ref_w),
+                    img_h=int(_orig_ref_h),
+                    out_dir=out_dir,
+                )
 
             # Pixel-space lateral hint as a sanity check.  When the bbox bottom
             # is below the table top in image (mask captured pixels under the
@@ -4978,7 +5152,7 @@ def run(output_dir: str | Path, first_only: bool = False, animate: bool = False,
                 # surface.  Trust the pixel hint (which used the projected
                 # local +X axis directly).  Treat near-zero |_cx_pixel| (<5cm)
                 # as "centred" and skip the override.
-                if (abs(_cx_pixel) > 0.05
+                if (not _vggt_rel_used and abs(_cx_pixel) > 0.05
                         and abs(_cx_hint) > 0.05
                         and (_cx_pixel * _cx_hint) < 0):
                     print(f"    [surface_backproj] cx sign disagreement: "
@@ -5038,7 +5212,11 @@ def run(output_dir: str | Path, first_only: bool = False, animate: bool = False,
             )
             if facing == "toward_room" and furn_type.lower() not in _SEATING_TYPES:
                 R_furn = _rot_matrix(furn)
-                fwd = R_furn @ np.array([0.0, 0.0, 1.0])
+                # The furniture's real front is R @ _local_front (the GLB's
+                # detected front), not R @ +Z — office8's desk has
+                # _local_front=-Z, so +Z aimed the monitor/lamp at the wall.
+                fwd = R_furn @ np.array(furn.get("_local_front") or [0.0, 0.0, 1.0],
+                                        dtype=np.float64)
                 fwd[1] = 0.0
                 fwd_n = float(np.linalg.norm(fwd))
                 if fwd_n > 0.01:
@@ -5087,6 +5265,12 @@ def run(output_dir: str | Path, first_only: bool = False, animate: bool = False,
                             "keyboard", "computer keyboard", "tv", "television", "screen",
                         )
                         _is_screen_centre = any(kw in phrase.lower() for kw in _SCREEN_ITEMS_CENTRE)
+                        # The ergonomic chair-centre rule is for a screen on a DESK.  A TV on a
+                        # TV cabinet / console got pulled toward the sofa's axis and pushed to the
+                        # back edge, away from where the photo shows it.
+                        _ftype = str(furn.get("type") or furn.get("phrase") or "").lower()
+                        if _is_screen_centre and not any(k in _ftype for k in ("desk", "workstation", "computer table", "study table")):
+                            _is_screen_centre = False
                         _use_chair_centre = (
                             _is_screen_centre
                             or (
@@ -5262,6 +5446,7 @@ def run(output_dir: str | Path, first_only: bool = False, animate: bool = False,
             if _mf_seg:
                 _mp_seg = out_dir / "decorations" / "segmented" / _mf_seg
                 _mask_blob_count = _count_mask_components(_mp_seg)
+            entry["_vggt_h"] = _vggt_deco_height(out_dir, _mf_seg)
             refined_scale = _silhouette_scale_refine(
                 entry, box_px, camera,
                 render_w=_furn_render_ds.width,
@@ -7960,6 +8145,14 @@ def run(output_dir: str | Path, first_only: bool = False, animate: bool = False,
                 break
             print(f"  [pos_refine] pass {_pr_pass}: moved {_pr_moved} "
                   f"item(s)")
+        try:
+            _seg_box_by_idx = {int(x.get("seg_index", -1)): x.get("box_px")
+                               for x in json.loads((out_dir / "decorations" / "segment_results.json")
+                                                   .read_text()).get("segments", [])}
+            _deco_nudge_loop(out_dir, placements, placements_dir, inpaint_dir, camera,
+                             _ref_photo, furn_map, furn_box_px_by_idx, _seg_box_by_idx)
+        except Exception as _ne:
+            print(f"  [nudge] skipped: {_ne}")
 
         # ── After pos_refine: re-run on-surface overlap resolution ──
         # The VLM often picks the SAME slot ("center, back") for two
@@ -8750,6 +8943,135 @@ def _build_furn_zbuf(out_dir: Path, camera: dict, W: int, H: int) -> "np.ndarray
         return None
 
 
+_NUDGE_PROMPT = """\
+You are checking WHERE "{phrase}" sits on its {furn_type}, compared with the real photo.
+
+Image 1: crop of the REAL PHOTO around the {furn_type}; the {phrase} is outlined in red.
+Image 2: the same crop of our 3D RENDER (same camera); our {phrase} is outlined in red.
+
+Compare the {phrase}'s position RELATIVE TO THE {furn_type} (not the whole image):
+is it equally far toward the viewer / away from the viewer, and equally far left / right
+on the {furn_type}?  Use what you see (camera directions).
+
+If it already matches closely, return {{"correct": true, "reasoning": "..."}}.
+Otherwise say which way OUR {phrase} (Image 2) must move to match Image 1:
+{{"correct": false,
+  "depth": "toward_viewer" | "away" | "none",
+  "side": "left" | "right" | "none",
+  "amount": "small" | "medium" | "large",
+  "reasoning": "..."}}
+small = a few cm, medium = about a tenth of the {furn_type}, large = about a fifth.
+Return ONLY the JSON."""
+
+
+def _cam_project_fn(camera: dict, W: int, H: int):
+    p0 = np.array(camera["position_m"], float)
+    f = np.array(camera["look_at_m"], float) - p0; f /= np.linalg.norm(f)
+    r = np.cross(f, [0.0, 1.0, 0.0]); r /= np.linalg.norm(r); u = np.cross(r, f)
+    fx = W / (2.0 * np.tan(np.radians(float(camera["hfov_deg"])) / 2.0))
+
+    def proj(w):
+        v = np.asarray(w, float) - p0; z = float(v @ f)
+        if z <= 0.05:
+            return None
+        return W / 2.0 + fx * float(v @ r) / z, H / 2.0 - fx * float(v @ u) / z
+    fh = f.copy(); fh[1] = 0; fh /= max(np.linalg.norm(fh), 1e-9)
+    rh = np.cross(fh, [0.0, 1.0, 0.0]); rh /= max(np.linalg.norm(rh), 1e-9)
+    return proj, rh, fh
+
+
+def _deco_nudge_loop(out_dir, placements, placements_dir, inpaint_dir, camera,
+                     ref_photo, furn_map, furn_box_px_by_idx, seg_box_by_idx) -> None:
+    """12-18 (user): let the VLM pull each on-surface decoration toward / away from
+    the viewer (and left / right) until its spot on the furniture matches the photo.
+    Runs after the geometric placement and the slot refine.  No pass cap: an item
+    stops when the VLM says it matches or when its moves stop having an effect;
+    each direction reversal halves its step, so it cannot oscillate forever.
+    SCENEWEAVE_DECO_NUDGE=0 turns it off."""
+    if os.environ.get("SCENEWEAVE_DECO_NUDGE", "1") == "0" or ref_photo is None:
+        return
+    from PIL import ImageDraw as _IDraw
+    RW, RH = ref_photo.size
+    state: dict = {}
+    k = 0
+    while True:
+        rp = placements_dir / f"render_nudge_pass{k}.png"
+        _do_render(out_dir, placements, rp, inpaint_dir=inpaint_dir)
+        rimg = Image.open(rp).convert("RGB")
+        proj, cam_r, cam_f = _cam_project_fn(camera, rimg.width, rimg.height)
+        sx, sy = rimg.width / RW, rimg.height / RH
+        moved = 0
+        for e in placements:
+            if e.get("placement_type", "on_surface") != "on_surface" or e.get("_pos_locked"):
+                continue
+            si = int(e.get("seg_index", -1)); st = state.setdefault(si, {"f": 1.0, "last": {}, "done": False})
+            if st["done"]:
+                continue
+            furn = furn_map.get(e.get("furniture_index")); fbox = furn_box_px_by_idx.get(e.get("furniture_index"))
+            dbox = seg_box_by_idx.get(si)
+            if furn is None or fbox is None or dbox is None:
+                st["done"] = True; continue
+            # crop around the furniture (photo coords), with margin
+            fw, fh_ = fbox[2] - fbox[0], fbox[3] - fbox[1]
+            cb = [max(0, fbox[0] - 0.25 * fw), max(0, min(fbox[1], dbox[1]) - 0.25 * fh_),
+                  min(RW, fbox[2] + 0.25 * fw), min(RH, fbox[3] + 0.15 * fh_)]
+            ph = ref_photo.copy(); _IDraw.Draw(ph).rectangle(dbox, outline=(255, 0, 0), width=4)
+            ph = ph.crop([int(v) for v in cb])
+            # our item's projected box
+            pos = np.array(e["position_m"], float); sz = e.get("size_m", {})
+            R = np.array(e.get("rotation_3x3", np.eye(3).tolist()), float)
+            hw, hh, hd = sz.get("width_m", .2) / 2, sz.get("height_m", .2), sz.get("depth_m", .2) / 2
+            pts = [proj(pos + R @ np.array([a * hw, b, c * hd])) for a in (-1, 1) for b in (0, hh) for c in (-1, 1)]
+            pts = [q for q in pts if q is not None]
+            if not pts:
+                st["done"] = True; continue
+            xs, ys = [q[0] for q in pts], [q[1] for q in pts]
+            rr = rimg.copy(); _IDraw.Draw(rr).rectangle([min(xs), min(ys), max(xs), max(ys)], outline=(255, 0, 0), width=4)
+            rr = rr.crop([int(cb[0] * sx), int(cb[1] * sy), int(cb[2] * sx), int(cb[3] * sy)])
+            phrase = e.get("phrase", "object"); ftype = furn.get("type", "furniture")
+            res = _vlm_call_json([
+                {"type": "text", "text": _NUDGE_PROMPT.format(phrase=phrase, furn_type=ftype)},
+                {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{_encode_pil(ph)}"}},
+                {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{_encode_pil(rr)}"}}],
+                max_tokens=250)
+            if not res or res.get("correct"):
+                print(f"    [nudge] '{phrase}' on {ftype}: matches"
+                      + (f" — {str(res.get('reasoning',''))[:70]}" if res else " (no answer)"))
+                st["done"] = True; continue
+            d = {"toward_viewer": -1, "away": 1}.get(str(res.get("depth", "none")), 0)
+            sd = {"left": -1, "right": 1}.get(str(res.get("side", "none")), 0)
+            if d == 0 and sd == 0:
+                st["done"] = True; continue
+            for ax, sg in (("d", d), ("s", sd)):
+                if sg and st["last"].get(ax, 0) == -sg:
+                    st["f"] *= 0.5                          # reversed: halve the step
+                if sg:
+                    st["last"][ax] = sg
+            if st["f"] < 0.2:
+                print(f"    [nudge] '{phrase}': oscillating — stopping here"); st["done"] = True; continue
+            fsz = furn["size_m"]; L = max(float(fsz["width_m"]), float(fsz["depth_m"]))
+            step = max(0.03, {"small": 0.04, "medium": 0.10, "large": 0.20}.get(str(res.get("amount")), 0.08) * L) * st["f"]
+            Rf = np.array(furn.get("rotation_3x3", np.eye(3).tolist()), float); fp = np.array(furn["position_m"], float)
+            new = pos + step * (d * cam_f + sd * cam_r)
+            off = new - fp; cx, cz = float(off @ Rf[:, 0]), float(off @ Rf[:, 2])
+            mx = max(0.0, float(fsz["width_m"]) / 2 - hw); mz = max(0.0, float(fsz["depth_m"]) / 2 - hd)
+            cx, cz = float(np.clip(cx, -mx, mx)), float(np.clip(cz, -mz, mz))
+            new = fp + cx * Rf[:, 0] + cz * Rf[:, 2]
+            ny = _actual_surface_height(out_dir, float(new[0]), float(new[2]), float(pos[1]))
+            if abs(ny - pos[1]) > 0.10:
+                print(f"    [nudge] '{phrase}': move would leave the top — stopping"); st["done"] = True; continue
+            new[1] = ny
+            if float(np.linalg.norm(new - pos)) < 0.01:
+                print(f"    [nudge] '{phrase}': at the edge of the top — stopping"); st["done"] = True; continue
+            e["position_m"] = new.tolist(); moved += 1
+            print(f"    [nudge] '{phrase}' on {ftype}: {res.get('depth')}/{res.get('side')} "
+                  f"{res.get('amount')} → moved {step*100:.0f} cm. {str(res.get('reasoning',''))[:70]}")
+        print(f"  [nudge] pass {k}: moved {moved} item(s)")
+        if moved == 0:
+            break
+        k += 1
+
+
 def _do_render(out_dir: Path, placements_so_far: list[dict], dst: Path,
                inpaint_dir: "Path | None" = None,
                base_img: "Image.Image | None" = None) -> None:
@@ -8974,7 +9296,18 @@ def _silhouette_scale_refine(
             # clamp around 1.0 keeps the VLM scale mostly intact, avoiding
             # half-sized pillows behind another pillow.
             ratio_clamped = float(np.clip(ratio_geom, 0.85, 1.30))
+            # ...unless the projection is wildly larger than the mask in BOTH axes:
+            # that is a mis-scaled mesh, not occlusion, so shrink to fit the mask.
+            if ratio_max < 0.33:
+                ratio_clamped = float(max(ratio_max, 1e-3))
             _mode = "partial-aspect" if _aspect_partial else "partial"
+        _vh = entry.get("_vggt_h")
+        if _vh and hh > 0:
+            _r_v = float(np.clip(_vh / (2.0 * hh), 0.6, 1.6))
+            print(f"    [silhouette] VGGT height {_vh:.2f} m vs ours {2*hh:.2f} m → ×{_r_v:.2f} "
+                  f"(instead of the depth-sensitive 2-D fit ×{ratio_clamped:.2f})")
+            ratio_clamped = _r_v
+            _mode = "vggt-height"
         new_scale = scale * ratio_clamped
         print(f"    [silhouette] proj={proj_w:.1f}×{proj_h:.1f}px  "
               f"mask={mask_w:.1f}×{mask_h:.1f}px  w_r={w_ratio:.2f} h_r={h_ratio:.2f} "

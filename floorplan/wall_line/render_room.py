@@ -411,6 +411,12 @@ def render_room(
     """
     if hide_orients is None:
         hide_orients = set()
+        # outdoor mode: draw the ground plane only.  The floorplan stage still sees
+        # the full box (camera calibration matches its edges to the photo).
+        if _os.environ.get("SCENEWEAVE_STAGE", "floorplan") not in ("floorplan", "geometry_refine"):
+            from scene_mode import is_outdoor
+            if is_outdoor():
+                hide_orients = {"back", "front", "left", "right", "ceiling"}
 
     try:
         import trimesh

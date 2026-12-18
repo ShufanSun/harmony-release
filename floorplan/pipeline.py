@@ -301,6 +301,14 @@ def _run_stage2(image_path: str, out: Path,
                     n_iter=vggt_n_iter,
                 )
             save_camera(cam_vggt, str(cam_vggt_path))
+            if vlm_cam_path.exists():
+                # VLM viewpoint check: refined vs Stage-1 camera (empty-shell renders
+                # next to the photo); reverts to Stage 1 if the VLM clearly prefers it.
+                try:
+                    from floorplan.camera_vlm_check import check_camera
+                    check_camera(out, image_path)
+                except Exception as _cc:
+                    print(f"[stage2] camera VLM check skipped: {_cc}")
         except Exception as e:
             print(f"[stage2] VGGT alignment failed: {e}")
             if vlm_cam_path.exists():
@@ -1005,17 +1013,35 @@ def _vlm_assess_lighting(reference_path: str, render_path: str) -> str:
     return "ok"
 
 
+def _mean_luma(path: str, ignore_rgb: tuple[int, int, int] | None = None) -> float:
+    """Mean luminance (0-255) of an image, optionally ignoring background pixels."""
+    import numpy as np
+    from PIL import Image
+    a = np.asarray(Image.open(path).convert("RGB"), np.float32)
+    y = 0.299 * a[..., 0] + 0.587 * a[..., 1] + 0.114 * a[..., 2]
+    if ignore_rgb is not None:
+        m = np.any(np.abs(a - np.asarray(ignore_rgb, np.float32)) > 2, axis=-1)
+        if m.mean() > 0.05:
+            y = y[m]
+    return float(y.mean())
+
+
 def _run_stage4(out: Path, camera_path: str, image_path: str) -> str:
     """
     Render the room with the VGGT-aligned camera and Qwen-generated textures,
-    iteratively adjusting light intensity under VLM supervision until the
-    overall brightness matches the reference photo (or a budget is hit).
+    adjusting the light level under VLM supervision until the overall brightness
+    matches the reference photo.  There is no iteration budget: the old loop
+    (+0.1 per step, 6 iterations) stopped while the VLM still said "too_dark" on
+    every 3D-FRONT test room and shipped the render one step short of where it
+    had got to.
 
-    Algorithm:
-      - Start at intensity=0.7 (intentionally on the dark side of plausible)
-      - Step +0.1 each iteration while VLM says 'too_dark'
-      - On the first 'too_bright' (overshoot), halve the step and reverse
-      - Continue contracting steps until VLM says 'ok' or max_iters hit
+    Algorithm (bracketing search on the VLM verdict):
+      - start at intensity 0.7; while the VLM says too_dark grow ×1.5 (too_bright: ÷1.5)
+      - once both a too_dark and a too_bright level are known, bisect between them
+      - when intensity alone stops brightening the render (lit surfaces saturate,
+        the rest is ambient), raise the ambient term too
+      - stop when the VLM says "ok", or when the too_dark/too_bright boundary is
+        pinned to within 1% (the closest match the VLM can tell apart)
     """
     from floorplan.wall_line.render_room import render_room
 
@@ -1030,13 +1056,9 @@ def _run_stage4(out: Path, camera_path: str, image_path: str) -> str:
         print(f"[stage4] No walls.obj found — skipping render.")
         return ""
 
-    intensity      = 0.7
-    step           = 0.1
-    last_verdict   = None
-    max_iters      = 6
-    history: list[tuple[float, str]] = []
+    bg = (26, 26, 26)
 
-    for it in range(1, max_iters + 1):
+    def _render(intensity: float, ambient: float) -> bool:
         try:
             render_room(
                 mesh_path=str(obj_path),
@@ -1044,33 +1066,68 @@ def _run_stage4(out: Path, camera_path: str, image_path: str) -> str:
                 out_path=str(render_path),
                 texture_dir=str(out),
                 ref_image_path=image_path,
-                ambient=0.4,
+                ambient=ambient,
                 light_intensity=intensity,
+                bg_color=bg,
             )
+            return True
         except Exception as e:
-            print(f"[stage4] Render failed at intensity={intensity:.2f}: {e}")
+            print(f"[stage4] Render failed at intensity={intensity:.3f} ambient={ambient:.3f}: {e}")
+            return False
+
+    try:
+        l_ref = _mean_luma(image_path)
+    except Exception:
+        l_ref = float("nan")
+    intensity, ambient = 0.7, 0.4
+    dark: tuple[float, float] | None = None      # brightest (intensity, ambient) judged too_dark
+    bright: tuple[float, float] | None = None    # darkest  (intensity, ambient) judged too_bright
+    prev_l = None
+    history: list[tuple[float, float, float, str]] = []
+    it = 0
+    while True:
+        it += 1
+        if not _render(intensity, ambient):
             return ""
-
+        l_r = _mean_luma(str(render_path), bg)
         verdict = _vlm_assess_lighting(image_path, str(render_path))
-        history.append((round(intensity, 3), verdict))
-        print(f"[stage4] iter {it}: intensity={intensity:.2f}  VLM={verdict}")
-
+        history.append((round(intensity, 4), round(ambient, 4), round(l_r, 1), verdict))
+        print(f"[stage4] iter {it}: intensity={intensity:.3f} ambient={ambient:.3f}  "
+              f"luma render/photo={l_r:.1f}/{l_ref:.1f}  VLM={verdict}")
         if verdict == "ok":
             break
-
-        if last_verdict is not None and last_verdict != verdict:
-            step *= 0.5
-        if verdict == "too_dark":
-            intensity += step
-        else:  # too_bright
-            intensity -= step
-        last_verdict = verdict
-
-        intensity = max(0.2, min(2.5, intensity))
-        if step < 0.01:
+        # nothing brighter (darker) can be rendered: the render is already white (black)
+        if (verdict == "too_dark" and l_r >= 250) or (verdict == "too_bright" and l_r <= 5):
+            print(f"[stage4] ⚠ VLM still says {verdict} with the render at luma {l_r:.0f} — "
+                  f"no brighter/darker render exists; keeping it")
             break
+        if verdict == "too_dark":
+            dark = (intensity, ambient)
+        else:
+            bright = (intensity, ambient)
+        if dark and bright:
+            if abs(bright[0] - dark[0]) <= 0.01 * max(bright[0], dark[0]) and \
+               abs(bright[1] - dark[1]) <= 0.01 * max(bright[1], dark[1]):
+                intensity, ambient = 0.5 * (dark[0] + bright[0]), 0.5 * (dark[1] + bright[1])
+                _render(intensity, ambient)
+                print(f"[stage4] too_dark/too_bright boundary pinned to 1% — matched as closely "
+                      f"as the VLM can tell (intensity={intensity:.3f} ambient={ambient:.3f})")
+                break
+            intensity, ambient = 0.5 * (dark[0] + bright[0]), 0.5 * (dark[1] + bright[1])
+        elif verdict == "too_dark":
+            saturated = prev_l is not None and history[-2][3] == "too_dark" and l_r < prev_l * 1.02
+            intensity *= 1.5
+            if saturated:          # intensity no longer brightens the render: lift ambient too
+                ambient *= 1.5
+        else:
+            intensity /= 1.5
+            if history[-1][3] == "too_bright" and len(history) > 1 and history[-2][3] == "too_bright" \
+                    and prev_l is not None and l_r > prev_l * 0.98:
+                ambient /= 1.5
+        prev_l = l_r
 
-    print(f"[stage4] ✓ Final render → {render_path}  (intensity={intensity:.2f})")
+    print(f"[stage4] ✓ Final render → {render_path}  (intensity={intensity:.3f}, "
+          f"ambient={ambient:.3f}, {it} VLM check(s))")
     print(f"[stage4]   lighting history: {history}")
     return str(render_path)
 
@@ -1163,7 +1220,10 @@ def run_pipeline(
     # ceiling_h that makes the back-wall top corner project to VGGT's
     # ceiling-anchor target pixel, then rewrites walls.obj +
     # floorplan_analysis.json + re-renders render_vggt.png + overlay.
-    if "stage2.5" not in skip:
+    from scene_mode import is_outdoor as _is_out
+    if "stage2.5" not in skip and _is_out(out):
+        print("[stage2.5] outdoor scene — no ceiling to fit, skipped")
+    elif "stage2.5" not in skip:
         try:
             from floorplan.post_refine_ceiling import refine_ceiling_to_vggt_target
             refine_ceiling_to_vggt_target(out, verbose=True)
