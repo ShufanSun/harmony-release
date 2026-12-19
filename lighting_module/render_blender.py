@@ -299,7 +299,13 @@ def render(out_dir: str | Path, sources: list[dict] | None = None,
     # bake it now so every carpet scene gets its rug without a manual step (the
     # bake also auto-handles rug-on-white masks). Disable with SCENEWEAVE_NO_CARPET.
     carpet_glb = ldir / "objects" / "carpet.glb"
-    if (not carpet_glb.exists()
+    # Rebake when the carpet placement (or this bake code) is newer than the GLB:
+    # a stale carpet.glb from an earlier pass otherwise sticks forever.
+    _fp0 = out / "furniture" / "furniture_placements.json"
+    _stale = carpet_glb.exists() and any(
+        q.exists() and q.stat().st_mtime > carpet_glb.stat().st_mtime
+        for q in (_fp0, Path(__file__).with_name("bake_carpet.py")))
+    if ((not carpet_glb.exists() or _stale)
             and os.environ.get("SCENEWEAVE_NO_CARPET") != "1"):
         try:
             _fp = out / "furniture" / "furniture_placements.json"

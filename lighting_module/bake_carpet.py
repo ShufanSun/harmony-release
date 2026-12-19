@@ -47,6 +47,32 @@ def _carpet_segment_files(D: str, plc: dict) -> tuple[list, list]:
     return [], []
 
 
+def _clean_carpet_texture(path, span_x: float, span_z: float):
+    """The furniture stage's top-down rug image, cut out of its grey padding and
+    turned so its long side runs along the floor rectangle's long side. None when
+    there is no such image (SCENEWEAVE_CARPET_PHOTO_CROP=1 forces the photo crop)."""
+    if not path or not os.path.exists(path) or os.environ.get("SCENEWEAVE_CARPET_PHOTO_CROP") == "1":
+        return None
+    try:
+        im = Image.open(path).convert("RGB")
+        a = np.asarray(im).astype(np.int32)
+        # padding: flat grey/white canvas around the rug (low saturation, ~equal to the corner colour)
+        corner = np.median(np.concatenate([a[:4, :4].reshape(-1, 3), a[-4:, -4:].reshape(-1, 3)]), 0)
+        diff = np.abs(a - corner).sum(-1) > 30
+        rows, cols = np.where(diff.any(1))[0], np.where(diff.any(0))[0]
+        if len(rows) < 8 or len(cols) < 8:
+            return None
+        im = im.crop((int(cols.min()), int(rows.min()), int(cols.max()) + 1, int(rows.max()) + 1))
+        if (im.width >= im.height) != (span_x >= span_z) and abs(span_x - span_z) > 0.05 * max(span_x, span_z):
+            im = im.transpose(Image.Transpose.ROTATE_90)
+        out = im.convert("RGBA")
+        out.putalpha(255)
+        return out
+    except Exception as e:
+        print("[carpet] clean texture skipped:", e)
+        return None
+
+
 def bake(scene_dir: str) -> str | None:
     D = scene_dir
     pl = json.load(open(f"{D}/furniture/furniture_placements.json"))
@@ -285,6 +311,16 @@ def bake(scene_dir: str) -> str | None:
                           backproject_to_floor(x1, y1), backproject_to_floor(x0, y1)],
                          float)
         verts[:, 1] = 0.012           # lift just off the floor to avoid z-fighting
+    # Prefer the furniture stage's clean, top-down rug texture (carpet_img: the
+    # inpainted whole rug, the one the furniture render shows). The photo crop is
+    # a perspective view with the coffee table, sofa and props on top of it; its
+    # occluded pixels were filled with the rug's median colour, so stretched over
+    # the floor rectangle it read as a washed-out beige sheet ("carpet missing").
+    _clean = _clean_carpet_texture(carp[0].get("carpet_img"),
+                                   float(np.ptp(verts[:, 0])), float(np.ptp(verts[:, 2])))
+    if _clean is not None:
+        rgba = _clean
+        print(f"[carpet] texture from {os.path.basename(carp[0]['carpet_img'])} {rgba.size}")
     faces = np.array([[0, 1, 2], [0, 2, 3]])
     uv = np.array([[0, 0], [1, 0], [1, 1], [0, 1]], float)
 
