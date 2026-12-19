@@ -22,6 +22,31 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from object_placement.furniture.place_furniture_vggt import _camera_axes
 
 
+# Segment files are named segment_<index>_<type>_{crop,mask}.png, and the type
+# word is whatever segmentation called the floor covering: "carpet" (older
+# runs), "rug" or "area_rug" (unified segmentation types every floor covering
+# "rug"). Match the placement's own segment index together with a floor-covering
+# word, so the bake uses the crop of the rug that was placed (re-segmented passes
+# leave stale files that reuse an index, e.g. segment_03_rug next to
+# segment_03_sofa); fall back to the word alone.
+_CARPET_WORDS = ("carpet", "rug", "area_rug", "floor_mat", "doormat", "mat")
+
+
+def _carpet_segment_files(D: str, plc: dict) -> tuple[list, list]:
+    seg = f"{D}/furniture/segmented"
+    idx = plc.get("index")
+    pats = [f"segment_{idx:02d}_{{w}}"] if isinstance(idx, int) and idx >= 0 else []
+    pats.append("segment_*_{w}")
+    for pat in pats:
+        for w in _CARPET_WORDS:
+            stem = pat.format(w=w)
+            crop_p = sorted(glob.glob(f"{seg}/{stem}_crop.png"))
+            mask_p = sorted(glob.glob(f"{seg}/{stem}_mask.png"))
+            if crop_p and mask_p:
+                return crop_p, mask_p
+    return [], []
+
+
 def bake(scene_dir: str) -> str | None:
     D = scene_dir
     pl = json.load(open(f"{D}/furniture/furniture_placements.json"))
@@ -36,11 +61,11 @@ def bake(scene_dir: str) -> str | None:
         print("[carpet] no box_px/_mask_bbox on carpet placement — cannot bake")
         return None
 
-    crop_p = sorted(glob.glob(f"{D}/furniture/segmented/segment_*_carpet_crop.png"))
-    mask_p = sorted(glob.glob(f"{D}/furniture/segmented/segment_*_carpet_mask.png"))
+    crop_p, mask_p = _carpet_segment_files(D, carp[0])
     if not crop_p or not mask_p:
         print("[carpet] no carpet crop/mask segmentation found")
         return None
+    print(f"[carpet] segment files: {os.path.basename(crop_p[-1])}, {os.path.basename(mask_p[-1])}")
     crop = Image.open(crop_p[-1]).convert("RGB")
     mask_full = Image.open(mask_p[-1]).convert("L")
     # The furniture segmenter pads carpet crops onto a square canvas (gray
