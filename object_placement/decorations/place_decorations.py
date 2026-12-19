@@ -91,11 +91,21 @@ def _clamp_vlm_size(phrase: str, size_dict: dict) -> dict:
     standard clamp applies.
     """
     pl = phrase.lower()
+    # The VLM's measured size overrides the per-type ranges: it saw the object.  The
+    # ranges stay as a guard only for values outside 0.5x-2x of them (a unit slip or
+    # a misread), and as defaults when the VLM gave no size.
+    # SCENEWEAVE_VLM_OVERRIDES_RULES=0 restores the strict ranges.
+    _vlm_first = os.environ.get("SCENEWEAVE_VLM_OVERRIDES_RULES", "1") != "0"
+    _given = any(k in size_dict for k in ("height", "height_m"))
     for kw, lo, hi, max_w, max_d in _SIZE_CLAMPS:
         if kw in pl:
             h = float(size_dict.get("height", size_dict.get("height_m", 0.3)))
             w = float(size_dict.get("width",  size_dict.get("width_m",  h)))
             d = float(size_dict.get("depth",  size_dict.get("depth_m",  h)))
+            if _vlm_first and _given:
+                lo, hi = 0.5 * lo, 2.0 * hi
+                max_w = max(max_w, 1.1 * w) if max_w else max_w
+                max_d = max(max_d, 1.1 * d) if max_d else max_d
             _is_book = kw in ("book", "books")
             _avg_horiz = (w + d) / 2.0
             _flat_book = (_is_book
@@ -214,6 +224,40 @@ _BACK_REST_FRAC = 0.12  # low-poly sofa GLBs typically have thin back cushions
 _ARM_REST_WIDTH = 0.13
 
 _SEATING_TYPES = {"sofa", "couch", "loveseat", "chair", "armchair", "stool"}
+# Furniture that cannot host on_surface decorations, and beds.
+_NON_SURFACE_WORDS = {"plant", "floor_lamp", "floor lamp", "lamp", "tree",
+                      "sculpture", "statue"}
+_BED_WORDS = {"bed", "bunk_bed", "single_bed", "double_bed"}
+
+
+# What a furniture piece IS comes from its VLM `kind` (object_attrs) when it has
+# one; the word sets above are only the fallback for pieces without attrs.  Each
+# helper takes the furniture dict (or a type string / None).
+def _is_seating(f) -> bool:
+    from object_placement.object_attrs import kind_in
+    if f is None:
+        return False
+    return kind_in(f, ("sofa", "chair"), _SEATING_TYPES,
+                   skip_words=("table",))
+
+
+def _is_non_surface(f) -> bool:
+    from object_placement.object_attrs import kind_in
+    if f is None:
+        return False
+    t = (f if isinstance(f, str) else str(f.get("type", ""))).lower()
+    if any(w in t for w in ("sculpture", "statue")):
+        return True
+    return kind_in(f, ("plant", "lamp"), _NON_SURFACE_WORDS,
+                   skip_words=("stand", "shelf", "street", "lamp_table", "plant_table"))
+
+
+def _is_bed(f) -> bool:
+    from object_placement.object_attrs import kind_in
+    if f is None:
+        return False
+    return kind_in(f, ("bed",), _BED_WORDS,
+                   skip_words=("bedside", "flower_bed", "flower bed", "bedroom"))
 
 # Keywords in phrase that imply against_back → must land on seating furniture
 # Phrases for soft items that belong ON SEATING (sofa/chair), not on tables.
@@ -1428,8 +1472,8 @@ def _vlm_select_furniture(
 
     if ref_photo is not None:
         # Two-image mode: highlight on reference photo + labeled render.
-        # (box_px=None means the caller already drew the mask on ref_photo; before
-        # 12-18 that case silently fell to the render-only prompt.)
+        # (box_px=None means the caller already drew the mask on ref_photo; that case
+        # must not fall back to the render-only prompt.)
         ref_highlighted = (_highlight_bbox(ref_photo, box_px, scale=bbox_scale)
                            if box_px is not None else ref_photo)
         content: list[dict] = [
@@ -1755,7 +1799,11 @@ def _vlm_placement(
     content: list[dict] = [
         {
             "type": "text",
-            "text": _PLACEMENT_PROMPT.format(phrase=phrase, furn_type=furn_type),
+            "text": (_PLACEMENT_PROMPT.format(phrase=phrase, furn_type=furn_type)
+                     if furn_img is not None else
+                     _PLACEMENT_PROMPT.format(phrase=phrase, furn_type=furn_type).replace(
+                         f"Image 2: the furniture it will be placed on — a {furn_type}.",
+                         f"(No image of the furniture is available; it is a {furn_type}.)")),
         },
         {
             "type": "image_url",
@@ -2893,10 +2941,10 @@ def _vggt_relative_local(out_dir: Path, furn: dict, deco_mask_file: "str | None"
     """Where the decoration sits on its furniture IN THE PHOTO, as a fraction of the
     furniture's top, mapped onto OUR placed furniture -> local (cx, cz) metres.
 
-    12-18 (user): once we know which furniture a decoration is on, keep its relative
+    Once we know which furniture a decoration is on, keep its relative
     position on that furniture.  The older back-projection casts the photo pixel onto
     OUR furniture, so any offset in the furniture placement drags the decoration off
-    (pizza box at the table edge, frames at the side table's front).  Here both the
+    (e.g. to the table edge or the furniture's front).  Here both the
     decoration's base and the furniture's top come from the photo's own VGGT points, so
     the furniture placement error cancels.  SCENEWEAVE_DECO_VGGT_REL=0 turns it off."""
     if os.environ.get("SCENEWEAVE_DECO_VGGT_REL", "1") == "0" or not deco_mask_file:
@@ -2986,9 +3034,9 @@ def _vggt_relative_local(out_dir: Path, furn: dict, deco_mask_file: "str | None"
 
 def _vggt_deco_height(out_dir: Path, deco_mask_file: "str | None") -> "float | None":
     """Real height of a decoration from the photo's own 3D points (top - base of its
-    mask), independent of where we placed it.  12-18: the TV was grown x1.29 by the
-    silhouette fit because it sat deeper than in the photo (a farther object looks
-    smaller, so the fit enlarged it to 1.49 m).  None if unavailable."""
+    mask), independent of where we placed it.  The silhouette fit alone enlarges an object
+    placed deeper than in the photo (a farther object looks smaller, so the fit
+    grows it).  None if unavailable."""
     if os.environ.get("SCENEWEAVE_DECO_VGGT_SIZE", "1") == "0" or not deco_mask_file:
         return None
     try:
@@ -3929,10 +3977,10 @@ def run(output_dir: str | Path, first_only: bool = False, animate: bool = False,
 
     # Decoration code reads size_m["width_m"] as the extent along the furniture's LOCAL
     # X and depth_m along LOCAL Z.  Furniture placement names the long side width_m
-    # whatever axis it lies on, so for a mesh long along its local Z (the living room's
-    # TV cabinet: front = local -X) every on-top clamp squeezed decorations to ±13 cm of
-    # the middle of a 1.8 m cabinet, and the photo-relative position was measured
-    # across its thickness (12-18).  Re-pair them with the mesh's own local extents.
+    # whatever axis it lies on, so for a mesh long along its local Z (e.g. a TV
+    # cabinet with front = local -X) every on-top clamp would squeeze decorations into
+    # a narrow strip in the middle, and the photo-relative position would be measured
+    # across its thickness.  Re-pair them with the mesh's own local extents.
     for _f in furn_list:
         try:
             _sm = _f.get("size_m") or {}
@@ -4075,9 +4123,9 @@ def run(output_dir: str | Path, first_only: bool = False, animate: bool = False,
 
     # Load reference photo for two-image VLM select_furn
     _ref_photo: Image.Image | None = None
-    # 12-18: manhattan_reference.png is the wall-alignment line diagram (blank
-    # background + box + anchors), NOT the photo, so every decoration VLM check was
-    # judging against a line drawing.  Use the real input photo.
+    # manhattan_reference.png is the wall-alignment line diagram (blank
+    # background + box + anchors), NOT the photo, so every decoration VLM check would
+    # judge against a line drawing.  Use the real input photo.
     _env_ref = os.environ.get("SCENEWEAVE_REF_IMAGE")
     for _cand in ([Path(_env_ref)] if _env_ref else []) + [
                   out_dir / f"{out_dir.name}.png", out_dir / f"{out_dir.name}.jpg",
@@ -4175,8 +4223,7 @@ def run(output_dir: str | Path, first_only: bool = False, animate: bool = False,
             def _is_ab_seg(s: dict) -> bool:
                 ph = s.get("phrase", "").strip().lower()
                 fi = s.get("furniture_index", -1)
-                ft = furn_map.get(fi, {}).get("type", "").lower() if fi >= 0 else ""
-                return ft in _SEATING_TYPES and any(kw in ph for kw in ("pillow", "cushion"))
+                return _is_seating(furn_map.get(fi) if fi >= 0 else None) and any(kw in ph for kw in ("pillow", "cushion"))
 
             # First pass: group pillows by (original) furniture_index so we can
             # detect duplicates per piece.
@@ -4236,7 +4283,7 @@ def run(output_dir: str | Path, first_only: bool = False, animate: bool = False,
                 _other_seats = sorted(
                     [f for f in furn_list
                      if f.get("index", -2) != _wg_fi
-                     and f.get("type", "").lower() in _SEATING_TYPES
+                     and _is_seating(f)
                      and "position_m" in f
                      and f.get("index", -2) not in _occupied],
                     key=_cand_key,
@@ -4438,9 +4485,8 @@ def run(output_dir: str | Path, first_only: bool = False, animate: bool = False,
             _orig_f_trust    = furn_map[furn_idx_orig]
             _orig_ftype_trust = _orig_f_trust.get("type", "").lower()
             _orig_is_valid_surface = (
-                _orig_ftype_trust not in _SEATING_TYPES
-                and _orig_ftype_trust not in {"plant", "floor_lamp", "floor lamp", "lamp",
-                                               "tree", "sculpture", "statue"}
+                not _is_seating(_orig_f_trust)
+                and not _is_non_surface(_orig_f_trust)
                 and "position_m" in _orig_f_trust
                 and "size_m"     in _orig_f_trust
                 and "eff_h"      in _orig_f_trust
@@ -4449,9 +4495,8 @@ def run(output_dir: str | Path, first_only: bool = False, animate: bool = False,
                 _vlm_ftype_trust = furn_map.get(furn_idx, {}).get("type", "").lower() if furn_idx in furn_map else ""
                 _vlm_invalid = (
                     furn_idx == -1  # VLM said floor
-                    or _vlm_ftype_trust in {"plant", "floor_lamp", "floor lamp", "lamp",
-                                            "tree", "sculpture", "statue"}  # non-surface type
-                    or (not prefer_seating and _vlm_ftype_trust in _SEATING_TYPES)  # seating for on_surface item
+                    or _is_non_surface(furn_map.get(furn_idx))  # non-surface type
+                    or (not prefer_seating and _is_seating(furn_map.get(furn_idx)))  # seating for on_surface item
                 )
                 # Only trust original over VLM for same-type seating (sofas/chairs are
                 # visually similar and VLM often confuses them).  For tables/surfaces,
@@ -4461,7 +4506,7 @@ def run(output_dir: str | Path, first_only: bool = False, animate: bool = False,
                     furn_idx != furn_idx_orig
                     and furn_idx in furn_map
                     and _vlm_ftype_trust == _orig_ftype_trust
-                    and _orig_ftype_trust in _SEATING_TYPES  # only for seating confusion
+                    and _is_seating(_orig_f_trust)  # only for seating confusion
                 )
                 _trust_orig_final = False
                 if _vlm_invalid:
@@ -4522,12 +4567,13 @@ def run(output_dir: str | Path, first_only: bool = False, animate: bool = False,
                     furn_map.get(furn_idx_orig, {}).get("type", "").lower()
                     if furn_idx_orig >= 0 else ""
                 )
-                orig_is_seating = prefer_seating and (_orig_type_gc in _SEATING_TYPES)
+                orig_is_seating = prefer_seating and _is_seating(
+                    furn_map.get(furn_idx_orig) if furn_idx_orig >= 0 else None)
 
                 vlm_chose_seating = (
                     prefer_seating
                     and vlm_idx is not None
-                    and furn_map.get(vlm_idx, {}).get("type", "").lower() in _SEATING_TYPES
+                    and _is_seating(furn_map.get(vlm_idx))
                 )
                 if orig_is_seating:
                     # Original segmentation put this pillow on a specific seating piece.
@@ -4601,11 +4647,7 @@ def run(output_dir: str | Path, first_only: bool = False, animate: bool = False,
                     print(f"    [geo_check] pillow: VLM redirected to seating [{vlm_idx}] "
                           f"(orig was non-seating) — skipping geo override")
                 else:
-                    # Furniture types that cannot host on_surface decorations
-                    _NON_SURFACE_TYPES = {
-                        "plant", "floor_lamp", "floor lamp", "lamp", "tree",
-                        "sculpture", "statue",
-                    }
+                    # Furniture that cannot host on_surface decorations: _is_non_surface()
                     # Desk-only items that should never land on seating furniture
                     # (geo_check must not override VLM's desk choice to nearest chair)
                     _DESK_ONLY_PHRASES = {
@@ -4619,24 +4661,24 @@ def run(output_dir: str | Path, first_only: bool = False, animate: bool = False,
                     # similar tabletop item should never be redirected onto a bed —
                     # the geometric nearest from the bbox of a nightstand-lamp will
                     # often be the bed itself (it's the largest floor footprint).
-                    _BED_TYPES = {"bed", "bunk_bed", "single_bed", "double_bed"}
+                    # (_is_bed(): VLM kind "bed", else the _BED_WORDS names)
 
                     def _is_valid_candidate(f: dict) -> bool:
                         if f.get("index", -1) < 0:
                             return False
-                        ftype = f.get("type", "").lower()
-                        if prefer_seating and ftype not in _SEATING_TYPES:
+                        _seat = _is_seating(f)
+                        if prefer_seating and not _seat:
                             return False
                         # Desk-only items must not be redirected onto seating furniture
                         # nor onto a bed (bed is not seating but isn't a desk surface either).
-                        if _pl_is_desk_item and (ftype in _SEATING_TYPES or ftype in _BED_TYPES):
+                        if _pl_is_desk_item and (_seat or _is_bed(f)):
                             return False
                         # on_surface non-pillow items (books, bowl, plant…) must not
                         # land on seating furniture — they belong on tables/desks.
-                        if not prefer_seating and ftype in _SEATING_TYPES:
+                        if not prefer_seating and _seat:
                             return False
                         # Never place on_surface decorations on non-surface objects
-                        if not prefer_seating and ftype in _NON_SURFACE_TYPES:
+                        if not prefer_seating and _is_non_surface(f):
                             return False
                         return True
 
@@ -4661,8 +4703,8 @@ def run(output_dir: str | Path, first_only: bool = False, animate: bool = False,
                         ranked = sorted(
                             [(f["index"], _proj_dist(f)) for f in furn_list
                              if f.get("index", -1) >= 0
-                             and f.get("type", "").lower() not in _NON_SURFACE_TYPES
-                             and (prefer_seating or f.get("type", "").lower() not in _SEATING_TYPES)],
+                             and not _is_non_surface(f)
+                             and (prefer_seating or not _is_seating(f))],
                             key=lambda x: x[1],
                         )
                     if not ranked:
@@ -4678,8 +4720,8 @@ def run(output_dir: str | Path, first_only: bool = False, animate: bool = False,
                     _cur_ftype_gc = furn_map.get(furn_idx, {}).get("type", "").lower() if furn_idx in furn_map else ""
                     _cur_invalid_gc = (
                         furn_idx < 0  # floor — always override with nearest valid furniture
-                        or _cur_ftype_gc in _NON_SURFACE_TYPES
-                        or (not prefer_seating and _cur_ftype_gc in _SEATING_TYPES)
+                        or _is_non_surface(furn_map.get(furn_idx))
+                        or (not prefer_seating and _is_seating(furn_map.get(furn_idx)))
                     )
                     if _cur_invalid_gc:
                         cur_d2 = float("inf")
@@ -4735,8 +4777,8 @@ def run(output_dir: str | Path, first_only: bool = False, animate: bool = False,
                                     _geo_ftype = furn_map.get(_geo_result, {}).get("type", "").lower() if _geo_result >= 0 else ""
                                     _geo_invalid = (
                                         _geo_result == -1
-                                        or _geo_ftype in _NON_SURFACE_TYPES
-                                        or (not prefer_seating and _geo_ftype in _SEATING_TYPES)
+                                        or _is_non_surface(furn_map.get(_geo_result))
+                                        or (not prefer_seating and _is_seating(furn_map.get(_geo_result)))
                                     )
                                     if _geo_invalid:
                                         print(f"    [geo_vlm] VLM returned invalid [{_geo_result}] "
@@ -4786,6 +4828,29 @@ def run(output_dir: str | Path, first_only: bool = False, animate: bool = False,
     _phrase_occupied: "dict[str, set[int]]" = {}
     def _norm_phrase(p: str) -> str:
         return " ".join(p.lower().split())
+
+    # Canonicalize every decoration together first (independent VLM front checks);
+    # the loop below then finds each .canon.glb ready.
+    if use_vlm and __import__("os").environ.get("SCENEWEAVE_CANON_OBJECTS", "1") != "0":
+        _jobs = []
+        for _s in segments:
+            _g = _s.get("glb_file")
+            _cf = _s.get("crop_file")
+            if _g and (out_dir / _g).exists():
+                _cp = out_dir / "decorations" / "segmented" / _cf if _cf else None
+                _jobs.append((out_dir / _g, _cp if _cp and _cp.exists() else None,
+                              _s.get("phrase", "decoration")))
+        if len(_jobs) > 1:
+            from concurrent.futures import ThreadPoolExecutor
+            from object_placement.canonical_objects import canonicalize as _canon_pf
+            def _pf(j):
+                try:
+                    _canon_pf(*j)
+                except Exception as _e:
+                    print(f"    [canon_obj] prefetch {j[0].name}: {_e}")
+            _nw = max(1, int(__import__("os").environ.get("SCENEWEAVE_VLM_PARALLEL", "4")))
+            with ThreadPoolExecutor(_nw) as _ex:
+                list(_ex.map(_pf, _jobs))
 
     for _seg_loop_idx, seg in enumerate(segments):
         seg_idx   = seg["seg_index"]
@@ -4908,9 +4973,14 @@ def run(output_dir: str | Path, first_only: bool = False, animate: bool = False,
         furn_img = None
         if furn is not None:
             furn_glb = furn.get("glb_path", "")
+            # canonical meshes are named inpaint_05_desk.canon.glb: strip every
+            # suffix after the base name (the image is inpainted/inpaint_05_desk.png)
+            _fst = Path(furn_glb).name.split(".")[0] if furn_glb else ""
             for candidate in [
+                out_dir / "furniture" / "inpainted" / (_fst + ".png") if _fst else None,
                 out_dir / "furniture" / "inpainted" / (Path(furn_glb).stem + ".png"),
                 out_dir / furn_glb.replace(".glb", ".png") if furn_glb else None,
+                out_dir / "furniture" / "segmented" / (_fst.replace("inpaint_", "segment_") + "_crop.png") if _fst else None,
             ]:
                 if candidate and Path(candidate).exists():
                     furn_img = Image.open(candidate).convert("RGB")
@@ -4921,7 +4991,26 @@ def run(output_dir: str | Path, first_only: bool = False, animate: bool = False,
         crop_file = seg.get("crop_file")
         if crop_file and (out_dir / "decorations" / "segmented" / crop_file).exists():
             crop_path = out_dir / "decorations" / "segmented" / crop_file
-        front_local = _detect_decoration_front(glb_path, crop_path, phrase) if use_vlm else None
+        front_local = None
+        _canon_done = False
+        if __import__("os").environ.get("SCENEWEAVE_CANON_OBJECTS", "1") != "0":
+            # canonical frame: level base, footprint on X/Z, front matched to the
+            # photo and turned to +Z (object_placement/canonical_objects.py)
+            try:
+                from object_placement.canonical_objects import canonicalize as _canon
+                _ci = _canon(glb_path, crop_path, phrase, ask_front=use_vlm)
+                if _ci and _ci.get("glb"):
+                    glb_path = Path(_ci["glb"]); _canon_done = True
+                    try:
+                        glb_rel = str(glb_path.relative_to(out_dir))
+                    except ValueError:
+                        glb_rel = str(glb_path)
+                    if _ci.get("has_front"):
+                        front_local = np.array([0.0, 0.0, 1.0])
+            except Exception as _ce:
+                print(f"    [canon_obj] skipped: {_ce}")
+        if not _canon_done:
+            front_local = _detect_decoration_front(glb_path, crop_path, phrase) if use_vlm else None
         if front_local is not None:
             print(f"    [front_detect] local front={np.round(front_local, 2).tolist()}")
 
@@ -4951,7 +5040,8 @@ def run(output_dir: str | Path, first_only: bool = False, animate: bool = False,
             "tray", "book", "books", "remote", "pillow", "cushion",
         }
         pl = phrase.lower()
-        if any(kw in pl for kw in _TOWARD_ROOM_TYPES):
+        from object_placement.object_attrs import kind_in as _kind_in
+        if any(kw in pl for kw in _TOWARD_ROOM_TYPES) or _kind_in(seg, ("screen",)):
             facing = "toward_room"
             if facing != vlm.get("facing"):
                 print(f"    [facing] type-default → toward_room for '{phrase}'")
@@ -4962,7 +5052,7 @@ def run(output_dir: str | Path, first_only: bool = False, animate: bool = False,
 
         # Override placement type for seating + pillow combination
         if (placement_type == "on_surface"
-                and furn_type.lower() in _SEATING_TYPES
+                and _is_seating(furn)
                 and any(w in phrase.lower() for w in ("pillow", "cushion"))):
             placement_type = "against_back"
             print(f"    overriding to against_back (pillow on seating)")
@@ -4973,9 +5063,8 @@ def run(output_dir: str | Path, first_only: bool = False, animate: bool = False,
         # _SEATING_TYPES so the against_back override above doesn't fire,
         # which is correct for bed pillows (they lie flat); but the default
         # depth=middle leaves them adrift on the mattress.
-        _BED_TYPES_DEC = {"bed", "single_bed", "double_bed", "bunk_bed"}
         if (placement_type == "on_surface"
-                and furn_type.lower() in _BED_TYPES_DEC
+                and _is_bed(furn)
                 and any(w in phrase.lower() for w in ("pillow", "cushion"))):
             depth_pos = "back"
             print(f"    overriding depth_position → 'back' (pillow on bed → against headboard)")
@@ -5011,7 +5100,7 @@ def run(output_dir: str | Path, first_only: bool = False, animate: bool = False,
         # Compute world position
         world_pos: np.ndarray | None = None
 
-        if placement_type == "against_back" and furn_type.lower() in _SEATING_TYPES:
+        if placement_type == "against_back" and _is_seating(furn):
             if furn is None:
                 print(f"  against_back requested but no furniture — skipping")
                 continue
@@ -5210,7 +5299,7 @@ def run(output_dir: str | Path, first_only: bool = False, animate: bool = False,
                 and (abs(_local_xz[0]) > furn["size_m"]["width_m"] / 2.0
                      or abs(_local_xz[1]) > furn["size_m"]["depth_m"] / 2.0)
             )
-            if facing == "toward_room" and furn_type.lower() not in _SEATING_TYPES:
+            if facing == "toward_room" and not _is_seating(furn):
                 R_furn = _rot_matrix(furn)
                 # The furniture's real front is R @ _local_front (the GLB's
                 # detected front), not R @ +Z — office8's desk has
@@ -5225,7 +5314,7 @@ def run(output_dir: str | Path, first_only: bool = False, animate: bool = False,
                     _td_xz = np.array([toward_dir[0], toward_dir[2]])
                     seating_in_front = [
                         f for f in furn_list
-                        if f.get("type", "").lower() in _SEATING_TYPES
+                        if _is_seating(f)
                         and "position_m" in f
                         and float(np.dot(
                             np.array(f["position_m"])[[0, 2]] - _furn_xz, _td_xz
@@ -5318,7 +5407,7 @@ def run(output_dir: str | Path, first_only: bool = False, animate: bool = False,
                     # Furniture has no yaw — last-resort aim at nearest seating.
                     seating_nearby = [
                         f for f in furn_list
-                        if f.get("type", "").lower() in _SEATING_TYPES
+                        if _is_seating(f)
                         and "position_m" in f
                     ]
                     if seating_nearby and world_pos is None:  # may need a position first
@@ -6000,6 +6089,8 @@ def run(output_dir: str | Path, first_only: bool = False, animate: bool = False,
                     _vfy_is_ab = any(kw in _vfy_ph for kw in _AGAINST_BACK_PHRASES)
                     _vfy_cur_type = furn_map.get(furn_idx, {}).get("type", "").lower() if furn_idx >= 0 else ""
                     _vfy_new_type = furn_map.get(correct_idx, {}).get("type", "").lower() if correct_idx >= 0 else ""
+                    _vfy_cur_seat = _is_seating(furn_map.get(furn_idx) if furn_idx >= 0 else None)
+                    _vfy_new_seat = _is_seating(furn_map.get(correct_idx) if correct_idx >= 0 else None)
                     if seg.get("_dedup_protect_src") and _vfy_is_ab:
                         # Dedup already redistributed the duplicate off this
                         # piece — the seg still here is the LEGITIMATE occupant.
@@ -6009,8 +6100,8 @@ def run(output_dir: str | Path, first_only: bool = False, animate: bool = False,
                         print(f"  [verify] pillow on [{furn_idx}] is dedup-protected "
                               f"(sibling already redistributed) — blocking correction to [{correct_idx}]")
                         correct_idx = furn_idx
-                    elif (_vfy_is_ab and _vfy_cur_type in _SEATING_TYPES
-                            and _vfy_new_type in _SEATING_TYPES
+                    elif (_vfy_is_ab and _vfy_cur_seat
+                            and _vfy_new_seat
                             and _vfy_cur_type == _vfy_new_type):
                         # Only block same-type seating corrections (sofa↔sofa, chair↔chair)
                         # — VLM reliably confuses same-type instances but is correct when
@@ -6019,8 +6110,8 @@ def run(output_dir: str | Path, first_only: bool = False, animate: bool = False,
                               f"correction to [{correct_idx}] (VLM confuses same-room {_vfy_cur_type}s)")
                         correct_idx = furn_idx
                     elif (not _vfy_is_ab
-                          and _vfy_cur_type not in _SEATING_TYPES
-                          and _vfy_new_type in _SEATING_TYPES):
+                          and not _vfy_cur_seat
+                          and _vfy_new_seat):
                         # Block moving flat-surface items (books, lamps, monitors,
                         # keyboards) from a table onto seating.  These items can't
                         # physically rest on a sofa/chair seat — correcting them
@@ -6191,9 +6282,10 @@ def run(output_dir: str | Path, first_only: bool = False, animate: bool = False,
                                 # geometric sense.  This guards against a
                                 # common VLM hallucination where it claims a
                                 # photo pillow is on a table.
-                                _SEATING_LOWER = {t.lower() for t in _SEATING_TYPES}
-                                _both_seating = (_vfy_cur_ftype in _SEATING_LOWER
-                                                  and _vfy_new_ftype in _SEATING_LOWER)
+                                _vfy_cur_st = _is_seating(furn_map.get(furn_idx))
+                                _vfy_new_st = _is_seating(furn_map.get(correct_idx)
+                                                          if correct_idx >= 0 else None)
+                                _both_seating = _vfy_cur_st and _vfy_new_st
                                 # Seating→seating swaps (sofa↔chair, sofa↔armchair…)
                                 # for an against_back pillow are treated like
                                 # same-type swaps for geometric purposes:
@@ -6206,8 +6298,8 @@ def run(output_dir: str | Path, first_only: bool = False, animate: bool = False,
                                 # verify VLM mistakenly identify it as on a
                                 # neighbouring seating piece.
                                 if (placement_type == "against_back"
-                                        and _vfy_cur_ftype in _SEATING_LOWER
-                                        and _vfy_new_ftype not in _SEATING_LOWER):
+                                        and _vfy_cur_st
+                                        and not _vfy_new_st):
                                     print(f"    [verify geo] type mismatch "
                                           f"({_vfy_cur_ftype}→{_vfy_new_ftype}) but pillow needs "
                                           f"a seat back — blocking move off seating")
@@ -6261,7 +6353,7 @@ def run(output_dir: str | Path, first_only: bool = False, animate: bool = False,
                         new_world_pos = None
                         new_rotation  = rotation
 
-                        if placement_type == "against_back" and new_furn_type.lower() in _SEATING_TYPES:
+                        if placement_type == "against_back" and _is_seating(new_furn):
                             _vfy_pref_cx = _bbox_preferred_cx(new_furn, box_px, camera,
                                                               img_w=int(_orig_ref_w),
                                                               img_h=int(_orig_ref_h),
@@ -6504,7 +6596,8 @@ def run(output_dir: str | Path, first_only: bool = False, animate: bool = False,
             "book", "books", "tray", "laptop", "remote",
             "magazine", "journal", "notebook", "folder",
         )
-        _is_screen_item = any(kw in phrase.lower() for kw in _SCREEN_ORIENT_TYPES)
+        _is_screen_item = (any(kw in phrase.lower() for kw in _SCREEN_ORIENT_TYPES)
+                           or _kind_in(seg, ("screen",)))   # VLM kind, if the entry has one
         _is_rect_any_item = (
             facing == "any"
             and placement_type == "on_surface"
@@ -8982,7 +9075,7 @@ def _cam_project_fn(camera: dict, W: int, H: int):
 
 def _deco_nudge_loop(out_dir, placements, placements_dir, inpaint_dir, camera,
                      ref_photo, furn_map, furn_box_px_by_idx, seg_box_by_idx) -> None:
-    """12-18 (user): let the VLM pull each on-surface decoration toward / away from
+    """Let the VLM pull each on-surface decoration toward / away from
     the viewer (and left / right) until its spot on the furniture matches the photo.
     Runs after the geometric placement and the slot refine.  No pass cap: an item
     stops when the VLM says it matches or when its moves stop having an effect;

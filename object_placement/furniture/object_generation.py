@@ -454,7 +454,7 @@ def run(
 
         # ── Check existing GLB ───────────────────────────────────────────────
         if glb_path.exists() and obj_type in _FLAT_TYPES:
-            # 12-18: a rug first typed "area_rug" got a Hunyuan mesh; once re-typed as a
+            # A rug first typed "area_rug" got a Hunyuan mesh; once re-typed as a
             # rug that object-space mesh was reused as if it were a world-space carpet
             # (placed at the origin, ~0 area, so no rug in the render).  Flat types are
             # always drawn as a flat quad from their texture: never reuse a mesh here.

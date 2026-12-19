@@ -61,7 +61,7 @@ _TYPE_DESCRIPTOR: dict[str, str] = {
     ),
     "shelf": (
         "a photorealistic wall shelf unit, clean horizontal boards, "
-        "sharp bracket edges, empty shelves, no wall behind, "
+        "sharp bracket edges, every item on its shelves kept, no wall behind, "
         "ultra-sharp woodwork detail, 4K"
     ),
     "tv": (
@@ -209,8 +209,30 @@ def _encode_pil(img: Image.Image) -> str:
     return base64.b64encode(buf.getvalue()).decode()
 
 
+_CONTAINER_KEYS = ("shelf", "bookcase", "bookshelf", "rack", "cabinet", "cupboard",
+                   "niche", "display", "cubby", "ledge", "storage", "organizer", "organiser")
+
+
+def _prompt_type(obj_type: str) -> str:
+    """Wall containers (wall_bookshelf, spice_rack, wall_cabinet ...) use the shelf
+    prompt, which keeps what sits on them: the segment type is the raw label, so an
+    exact "shelf" match missed them and they got the generic one-object prompt that
+    strips their contents."""
+    t = (obj_type or "").lower()
+    if t not in _TYPE_NEG and any(k in t for k in _CONTAINER_KEYS):
+        return "shelf"
+    return obj_type
+
+
 def _build_prompt(obj_type: str, phrase: str) -> str:
     import os as _os
+    obj_type = _prompt_type(obj_type)
+    if _os.environ.get("SCENEWEAVE_INPAINT_SHORT") and obj_type == "shelf":
+        t = (phrase or "wall shelf").replace("_", " ")
+        return (f"Extract the {t} shown, together with every item on or in it (books, "
+                f"bottles, jars, decor), and amodally complete it into one whole unit on a "
+                f"plain grey background. Keep the items exactly where they are; do not empty "
+                f"it. Remove only the room around it (wall, floor, people).")
     if _os.environ.get("SCENEWEAVE_INPAINT_SHORT"):
         t = obj_type.replace("_", " ")
         return (f"Extract the {t} shown and amodally complete it into a single, whole "
@@ -386,6 +408,7 @@ def _inpaint_window(canvas: Image.Image, phrase: str) -> Image.Image | None:
 def _call_edit(canvas: Image.Image, obj_type: str, phrase: str,
                text_driven: bool = False) -> Image.Image | None:
     prompt = _build_prompt(obj_type, phrase)
+    obj_type = _prompt_type(obj_type)
     neg    = _TYPE_NEG.get(obj_type, _GLOBAL_NEG)
     cfg    = _TYPE_CFG.get(obj_type, _DEFAULT_CFG)
     if text_driven:      # Hunyuan could not mesh the crop: let the prompt lead

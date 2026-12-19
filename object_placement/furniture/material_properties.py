@@ -29,6 +29,7 @@ import argparse
 import base64
 import io
 import json
+import os
 import re
 from pathlib import Path
 
@@ -239,23 +240,48 @@ def run(output_dir: str | Path, verbose: bool = True,
         except Exception:
             pass
 
-    glbs = sorted(p for p in obj_dir.glob("*.glb") if "carpet" not in p.name.lower())
+    # Only the meshes that were placed (the folder also holds rejected crops and
+    # superseded meshes, often several per piece); every GLB when
+    # there is no placement file yet.
+    placed = []
+    if plc.exists():
+        try:
+            for o in json.loads(plc.read_text()):
+                gp = o.get("glb_path") or o.get("glb_file") or ""
+                if gp and not o.get("is_carpet"):
+                    q = Path(gp) if Path(gp).is_absolute() else fdir / gp
+                    if q.exists() and q not in placed:
+                        placed.append(q)
+        except Exception:
+            placed = []
+    glbs = placed or sorted(p for p in obj_dir.glob("*.glb")
+                            if "carpet" not in p.name.lower()
+                            and not any(t in p.name for t in (".crop_rejected", ".raw.", ".canon.")))
     materials: dict[str, dict] = {}
     print(f"[material] estimating materials for {len(glbs)} furniture object(s) …")
-    for glb in glbs:
-        stem = glb.stem                      # e.g. inpaint_00_sofa
+
+    def _one(glb):
+        stem = glb.stem.removesuffix(".canon")      # e.g. inpaint_00_sofa
         m = re.match(r"inpaint_(\d+)_(.+)", stem)
         idx = int(m.group(1)) if m else -1
         otype = (m.group(2) if m else stem).replace("-", "_")
         img = inpaint_dir / f"{stem}.png"
         if not img.exists():
-            # fall back to any image with the same stem
             cand = list(inpaint_dir.glob(f"{stem}.*"))
             img = cand[0] if cand else None
         if img is None or not img.exists():
+            return glb, idx, otype, None
+        return glb, idx, otype, estimate_material(img, otype, size_m=sizes.get(glb.stem) or sizes.get(stem))
+
+    # the VLM calls are independent: run them together (SCENEWEAVE_VLM_PARALLEL, default 4)
+    from concurrent.futures import ThreadPoolExecutor
+    _nw = max(1, int(os.environ.get("SCENEWEAVE_VLM_PARALLEL", "4")))
+    with ThreadPoolExecutor(_nw) as ex:
+        results = list(ex.map(_one, glbs))
+    for glb, idx, otype, props in results:
+        if props is None:
             print(f"  [{idx:02d} {otype:<13}] no inpaint image — skipping")
             continue
-        props = estimate_material(img, otype, size_m=sizes.get(stem))
         applied = apply_to_glb(glb, props)
         props["glb"] = glb.name
         props["applied"] = applied
@@ -276,7 +302,7 @@ def run(output_dir: str | Path, verbose: bool = True,
     _SEATING = {"sofa", "couch", "sectional", "loveseat"}
 
     def _type_of(glbname: str) -> str:
-        mm = re.match(r"inpaint_\d+_(.+)\.glb", glbname)
+        mm = re.match(r"inpaint_\d+_(.+?)(?:\.canon)?\.glb", glbname)
         return (mm.group(1) if mm else "").replace("-", "_")
 
     fab = _CATEGORY_DEFAULTS["fabric"]

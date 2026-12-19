@@ -2619,7 +2619,7 @@ def align_camera(
         if cam.get("_floor_first_vlm_fallback"):
             # floor_first rejected the VGGT anchor as untrustworthy and returned
             # the VLM camera; pinning that camera to the same anchor would undo
-            # the fallback (bathroom: ~32 deg yaw onto the wrong corner).
+            # the fallback (it can turn the camera tens of degrees onto the wrong corner).
             print("[align] floor_first fell back to the VLM camera — "
                   "skipping the post-alignment look_at pin")
             _saved_mesh_anchor = None

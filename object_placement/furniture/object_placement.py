@@ -756,7 +756,13 @@ def _seating_side_wall_from_edge(seg: dict, cam: dict, obj_type: str):
     fills the frame), so use this bbox aspect+edge cue.  Returns 'left'/'right'
     or None.
     """
-    if obj_type.lower().replace("-", "_") not in _SEATING_TYPES_SIDE:
+    # VLM kind sofa/chair when the segment has attrs, else the names above.
+    # Stools are narrow on their own, so the tall-narrow cue does not apply.
+    from object_placement.object_attrs import kind_in
+    _t = obj_type.lower().replace("-", "_")
+    if "stool" in _t or not (_t in _SEATING_TYPES_SIDE or kind_in(
+            seg, ("sofa", "chair"), _SEATING_TYPES_SIDE,
+            skip_words=("table", "workbench"))):
         return None
     box = seg.get("box_px")
     W = float(cam.get("width_px", 0) or 0)
@@ -1443,9 +1449,12 @@ def run(output_dir: str | Path, no_wall_reasoning: bool = False) -> Path:
             _photo_img = None
         for entry in (analysis.get("placement_order", []) if _photo_img is not None else []):
             t = str(entry.get("type", "")).lower().replace("-", "_")
-            if not any(k in t for k in _BACK_WALL_TYPES):
-                continue
             seg = seg_by_idx.get(entry.get("index"))
+            # The names above, or the segment's VLM kind (bed / storage / shelf).
+            from object_placement.object_attrs import kind_in
+            if not (any(k in t for k in _BACK_WALL_TYPES)
+                    or (seg and kind_in(seg, ("bed", "storage", "shelf")))):
+                continue
             crop_img = None
             if seg and seg.get("crop_file") and (seg_dir / seg["crop_file"]).exists():
                 try:

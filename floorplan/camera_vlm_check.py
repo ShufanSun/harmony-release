@@ -233,13 +233,13 @@ def _blend(a: dict, b: dict, t: float, mesh: Path) -> dict:
     """A camera + room between candidates a (t=0) and b (t=1).
 
     Used when the VLM says the best camera's side floor lines are off and a rival errs
-    the other way (the bathroom: Stage 1's 3.2 m room at 70° had 'too-shallow side
-    floor lines', the box fit's 1.76 m room at 44° 'cuts through the vanity and the
-    bathtub, too narrow').  The true room is in between, and neither camera nor any
-    single-complaint fix of either reaches it.  Everything is interpolated together:
-    room width, room height, FOV, camera height/depth, view direction; the lateral
-    position is interpolated as a fraction of the room width (walls.obj is scaled from
-    its x-min, so that fraction is what the two cameras share)."""
+    the other way (e.g. one candidate has 'too-shallow side floor lines', the other a
+    room that is too narrow and cuts through the furniture).  The true room is in
+    between, and neither camera nor any single-complaint fix of either reaches it.
+    Everything is interpolated together: room width, room height, FOV, camera
+    height/depth, view direction; the lateral position is interpolated as a fraction
+    of the room width (walls.obj is scaled from its x-min, so that fraction is what
+    the two cameras share)."""
     from floorplan.vggt_estimates.boxfit_camera import _mesh_bounds
     lo, hi = _mesh_bounds(mesh)
     x0 = float(lo[0])

@@ -1,10 +1,10 @@
 """Give Hunyuan3D the masked crop directly; inpaint only when the crop needs it.
 
 Qwen image-edit inpainting costs ~2.5 min per object, and for an object the
-photo shows whole it buys nothing: the Mathes living room's armchair came back
-from Qwen essentially unchanged.  It matters when the object is incomplete in
-the photo: the sofa there is cut by the side table in front of it and by the
-image edge, so its crop alone would give Hunyuan half a sofa.
+photo shows whole it buys nothing: such an object comes back from Qwen
+essentially unchanged.  It matters when the object is incomplete in the photo:
+a sofa cut by a table in front of it and by the image edge would give Hunyuan
+half a sofa from its crop alone.
 
 So, per segment:
   * prepare(): before a domain's inpaint stage, ONE VLM call sees every crop of
@@ -162,8 +162,8 @@ def prepare(run_dir: str | Path, domain: str) -> list[int] | None:
             # Reuse a real inpaint already on disk (made before inpainting was
             # switched off) rather than the crop; drop a mesh that was built from
             # the crop so it is regenerated from the inpaint.
-            # match number AND name: a re-segmented scene renumbers its objects (the
-            # bathroom's toilet became #9 and picked up inpaint_09_potted_plant.png)
+            # match number AND name: a re-segmented scene renumbers its objects, so
+            # an object could pick up another object's inpaint by index alone)
             _slug = "".join(c if c.isalnum() else "_" for c in typ).strip("_")
             real = [p for p in sorted(inp.glob(f"inpaint_{i:02d}_*.png"))
                     if p.stem[len(f"inpaint_{i:02d}_"):].lower() in (_slug.lower(), typ.lower().replace(" ", "_"))]
@@ -253,8 +253,8 @@ def verify(run_dir: str | Path, domain: str, run_inpaint, regenerate) -> None:
     bad, tiles, built = [], [], []
     for seg in data.get("segments", []):
         # crop-built meshes, and meshes from a REUSED old inpaint (an old edit can be
-        # garbage: the living room's side cabinet inpaint was a grey diagonal strip and
-        # its mesh a featureless white cube)
+        # garbage, e.g. a grey strip whose mesh is a featureless
+        # white cube)
         reused = bool(seg.get("inpaint_reused"))
         if seg.get("inpaint_source") != "crop" and not reused:
             continue

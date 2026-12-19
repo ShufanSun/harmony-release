@@ -53,6 +53,7 @@ ALL_STAGES: list[str] = [
     "floorplan",
     "geometry_refine",
     "segment_scene",
+    "layout_fit",
     "room_scale",
     "gen_empty_room",
     "texture_from_reference",
@@ -69,6 +70,10 @@ ALL_STAGES: list[str] = [
     "furniture_object_generation",
     "furniture_placement",
     "furniture_materials",
+    # Furniture-level completeness check, BEFORE decorations: a desk the detector
+    # missed takes its globe, jug and bottles with it (no support → dropped), and
+    # finding it only at the end means redoing decorations, ceiling and lighting.
+    "check_missing_furniture",
     "detect_missing_decorations",
     "segment_decorations",
     "inpaint_decorations",
@@ -173,6 +178,11 @@ else:
     output_dir = Path("outputs") / datetime.now().strftime("%Y%m%d_%H%M%S")
     output_dir.mkdir(parents=True, exist_ok=True)
     print(f"HARMONY — image={ref_image}  dir={output_dir}")
+
+# VLM answers are cached per run (object_placement/_vlm_cache.py): a rerun or a
+# resumed stage gets the answers it already paid for instead of asking again.
+os.environ.setdefault("SCENEWEAVE_VLM_CACHE_DIR", str(output_dir.resolve() / "vlm_cache"))
+import object_placement._vlm_cache  # noqa: F401,E402
 
 # Store a canonical copy of the reference image inside the output dir so
 # --rerun-dir is self-contained without needing --image again.
@@ -366,8 +376,26 @@ def _stage_segment_scene() -> None:
 _run_stage("segment_scene", _stage_segment_scene)
 
 
-# Metric room scale (3D-FRONT test 12-18: the room's shape is right but its scale was
-# off 0.56-1.73x and 3/8 cameras sat outside the box).  Fuses the VLM's real heights of
+def _stage_layout_fit() -> None:
+    """Fit camera + room width to the photo's wall regions (VGGT normals), with the
+    segmented objects masked out — the camera candidates are only judged coarsely
+    upstream.  floorplan/layout_fit.py; SCENEWEAVE_LAYOUT_FIT=0 turns it off."""
+    if __import__("scene_mode").is_outdoor():
+        print("[layout_fit] outdoor scene — no walls to fit"); return
+    cp = output_dir / "camera_vggt.json"
+    if cp.exists() and "_layout_fit" in json.loads(cp.read_text()):
+        print("[layout_fit] already fitted — skipping"); return
+    from floorplan.layout_fit import fit
+    r = fit(output_dir)
+    if r:
+        results["layout_fit"] = r
+
+
+_run_stage("layout_fit", _stage_layout_fit)
+
+
+# Metric room scale (on 3D-FRONT rooms the shape can be right while the scale is
+# off 0.56-1.73x, with cameras sitting outside the box).  Fuses the VLM's real heights of
 # floor-standing furniture with the camera height, scales room + camera, and keeps the
 # camera inside the room.  Runs once per room, before the empty-room render and the
 # texture bake, so every later stage sees the corrected room.
@@ -380,16 +408,47 @@ def _stage_room_scale() -> None:
     if "_room_scale_applied" in json.loads(cp.read_text()):
         print("[room_scale] already applied to this room — skipping"); return
     from floorplan import scale_fusion as SF
+    import numpy as np
     try:
         est = SF.estimate(output_dir, ref_image)
     except Exception as exc:
         print(f"[room_scale] estimate failed ({exc}) — scale 1, camera-inside only")
         est = {"scale": 1.0, "votes": []}
     SF.apply(output_dir, est["scale"])
+    total = float(est["scale"])
+    # VGGT cross-check: re-measure every piece in the scaled room.  The VLM heights
+    # are fixed, so a correct scale leaves nothing to correct (residual ~1); a
+    # residual means the VGGT geometry disagrees with the scale just applied (e.g.
+    # a bad floor reference can read x1.3 more on re-measure).  One correction step, then
+    # the disagreement is recorded and flagged.
+    if os.environ.get("SCENEWEAVE_SCALE_CROSSCHECK", "1") != "0" and est.get("votes"):
+        checks = []
+        for _it in range(2):
+            try:
+                chk = SF.estimate(output_dir, ref_image, verbose=False)
+            except Exception as exc:
+                print(f"[room_scale] cross-check failed ({exc})"); break
+            r = float(chk.get("raw_scale", 1.0))
+            objs = [v for n_, v, _w in chk.get("votes", []) if str(n_).startswith("obj:")]
+            spread = (float(np.exp(np.std(np.log(objs)))) if len(objs) >= 2 else None)
+            checks.append({"residual": round(r, 4), "object_votes": len(objs),
+                           "vote_spread": None if spread is None else round(spread, 3)})
+            print(f"[room_scale] VGGT cross-check: residual x{r:.3f} over {len(objs)} piece(s)"
+                  + ("" if spread is None else f", spread x{spread:.2f}"))
+            if abs(np.log(r)) <= np.log(1.10) or _it == 1:
+                if abs(np.log(r)) > np.log(1.10):
+                    print("[room_scale] WARNING: VGGT geometry and the VLM heights still disagree "
+                          f"(x{r:.2f}) — room scale is uncertain")
+                break
+            SF.apply(output_dir, r)
+            total *= r
+            print(f"[room_scale] corrected by x{r:.3f} -> total x{total:.3f}")
+        est["cross_check"] = checks
+        est["scale_total"] = round(total, 4)
     for name in ("camera_vggt.json", "camera.json"):
         q = output_dir / name
         if q.exists():
-            c = json.loads(q.read_text()); c["_room_scale_applied"] = est["scale"]
+            c = json.loads(q.read_text()); c["_room_scale_applied"] = total
             q.write_text(json.dumps(c, indent=2))
     (output_dir / "room_scale.json").write_text(json.dumps(est, indent=2, default=float))
     results["room_scale"] = est["scale"]
@@ -652,6 +711,141 @@ def _stage_furniture_materials() -> None:
 
 
 _run_stage("furniture_materials", _stage_furniture_materials)
+
+
+_MISSING_FURN_PROMPT = """\
+Image 1 is a real room photo ({w} x {h} pixels). Image 2 is a render of the 3D scene
+built from it so far (its camera may differ a little): room shell, wall objects and
+FURNITURE only. Small objects on tables (books, bottles, vases, plates, lamps on
+tables) are NOT placed yet: ignore them.
+
+The furniture placed in the render, by id:
+{placed}
+
+Go through Image 1 and list EVERY piece of furniture you can see in it, one entry
+per physical piece (two desks side by side are two entries): tables, desks,
+counters, cabinets, floor-standing shelves and bookcases, chairs, stools, sofas,
+beds, benches, large plants in floor pots, floor lamps, rugs, appliances.
+Do NOT list wall-mounted things (shelves fixed to the wall, boards, pictures,
+mirrors, curtains) or ceiling lights: they are handled elsewhere.
+For each, give "matches": the id of the placed item above that IS this piece, or
+null if no placed item is this piece. Each id can match at most one entry. Match
+by what the piece is and where it stands, not by its exact look.
+
+Respond with ONLY a JSON object:
+{{"furniture": [{{"type": "short name", "box_px": [x1, y1, x2, y2],
+"matches": 3 or null, "description": "colour, material, where it is"}}]}}
+with box_px a tight box around the piece in Image 1 pixels."""
+
+
+def _stage_check_missing_furniture() -> None:
+    """Compare the furniture render with the photo; furniture that is absent (or
+    under-counted) goes back into scene segmentation as a hint (hinted boxes survive
+    the classifier) and the furniture stages run again, reusing every mesh already
+    on disk.  Up to SCENEWEAVE_FURN_MISSING_ROUNDS rounds (default 2; 0 = off)."""
+    rounds = int(os.environ.get("SCENEWEAVE_FURN_MISSING_ROUNDS", "2"))
+    if rounds <= 0 or no_vlm:
+        print("[check_missing_furniture] off"); return
+    import base64 as _b64, io as _io, re as _re
+    from PIL import Image as _Im
+    from object_placement.vlm_backend import vlm_post
+
+    def _enc(im):
+        im = im.copy(); im.thumbnail((1280, 1280)); b = _io.BytesIO(); im.save(b, "PNG")
+        return _b64.b64encode(b.getvalue()).decode()
+
+    fdir = output_dir / "furniture"
+    rep_p = fdir / "missing_furniture_report.json"
+    hints = []                                   # accumulated over rounds
+    for rnd in range(1, rounds + 1):
+        render_p = fdir / "render_furniture_placed.png"
+        if not render_p.exists():
+            print("[check_missing_furniture] no furniture render — skipping"); return
+        photo = _Im.open(ref_image).convert("RGB")
+        render = _Im.open(render_p).convert("RGB")
+        try:
+            pl = json.loads((fdir / "furniture_placements.json").read_text())
+        except Exception:
+            pl = []
+        _pl = [e for e in pl if isinstance(e, dict)]
+        placed = "\n".join(f"  {i}: {str(e.get('type') or e.get('name') or '?').replace('_', ' ')}"
+                            for i, e in enumerate(_pl)) or "  (none)"
+        w, h = photo.size
+        payload = {"model": "qwen3", "max_tokens": 1200, "messages": [{"role": "user", "content": [
+            {"type": "text", "text": _MISSING_FURN_PROMPT.format(w=w, h=h, placed=placed)},
+            {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{_enc(photo)}"}},
+            {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{_enc(render)}"}}]}]}
+        try:
+            r = vlm_post(payload, timeout=300); r.raise_for_status()
+            raw = r.json()["choices"][0]["message"]["content"]
+            raw = _re.sub(r"<think>[\s\S]*?</think>", "", raw)
+            m = _re.search(r"\{[\s\S]*\}", raw)
+            listed = (json.loads(m.group()) if m else {}).get("furniture") or []
+            used, found = set(), []
+            for it in listed:
+                if not isinstance(it, dict):
+                    continue
+                mt = it.get("matches")
+                if isinstance(mt, str) and mt.strip().isdigit():
+                    mt = int(mt)
+                if isinstance(mt, int) and 0 <= mt < len(_pl) and mt not in used:
+                    used.add(mt); continue
+                found.append(it)                 # no placed item is this piece
+            print(f"[check_missing_furniture] photo has {len(listed)} furniture piece(s), "
+                  f"{len(used)} matched to placed items")
+        except Exception as exc:
+            print(f"[check_missing_furniture] VLM check failed ({exc}) — continuing"); return
+        new = []
+        for it in found:
+            if not isinstance(it, dict) or not str(it.get("type", "")).strip():
+                continue
+            bx = it.get("box_px")
+            if not (isinstance(bx, list) and len(bx) == 4):
+                bx = None
+            else:
+                bx = [int(max(0, bx[0])), int(max(0, bx[1])), int(min(w, bx[2])), int(min(h, bx[3]))]
+                if bx[2] - bx[0] < 8 or bx[3] - bx[1] < 8:
+                    bx = None
+            new.append({"type": str(it["type"]).lower().strip(), "domain": "furniture",
+                        "box_px": bx, "description": str(it.get("description", ""))})
+        rep_p.write_text(json.dumps({"round": rnd, "placed": placed, "missing": new}, indent=2))
+        if not new:
+            print(f"[check_missing_furniture] round {rnd}: nothing missing"); return
+        print(f"[check_missing_furniture] round {rnd}: {len(new)} missing — "
+              + "; ".join(f"{m_['type']} {m_['box_px']}" for m_ in new))
+        if rnd == rounds and hints:
+            print("[check_missing_furniture] still missing after the last round — "
+                  "left for the end-of-run check"); return
+        hints += new
+        hint_p = fdir / "missing_furniture_hints.json"
+        prev = os.environ.get("SCENEWEAVE_MISSING_HINTS", "")
+        merged = list(hints)
+        if prev and Path(prev).exists() and Path(prev) != hint_p:
+            try:
+                merged += json.loads(Path(prev).read_text()).get("missing") or []
+            except Exception:
+                pass
+        hint_p.write_text(json.dumps({"missing": merged}, indent=2))
+        os.environ["SCENEWEAVE_MISSING_HINTS"] = str(hint_p)
+        print(f"[check_missing_furniture] re-segmenting with {len(merged)} hint(s), then "
+              f"re-running the furniture stages")
+        for nm, fn in (("segment_scene", _stage_segment_scene),
+                       ("segment_furniture", _stage_segment_furniture),
+                       ("inpaint_furniture", _stage_inpaint_furniture),
+                       ("furniture_placement_analysis", _stage_furniture_placement_analysis),
+                       ("furniture_object_generation", _stage_furniture_object_generation),
+                       ("furniture_placement", _stage_furniture_placement),
+                       ("furniture_materials", _stage_furniture_materials)):
+            _banner(f"{nm} (missing-furniture round {rnd})")
+            os.environ["SCENEWEAVE_STAGE"] = nm
+            try:
+                fn()
+            except Exception as exc:
+                print(f"[check_missing_furniture] {nm} failed ({exc}) — stopping recovery")
+                return
+
+
+_run_stage("check_missing_furniture", _stage_check_missing_furniture)
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Steps 12–16 — Decorations

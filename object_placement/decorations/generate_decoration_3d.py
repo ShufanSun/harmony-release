@@ -140,8 +140,7 @@ def run(
             continue
 
         # reuse only a mesh built from THIS source image: a re-segmented pass renumbers
-        # decorations, and index+name alone reused another object's mesh (12-18: the
-        # living room's pizza-box slot got pass 1's paper-bag mesh)
+        # decorations, and index+name alone could reuse another object's mesh
         import hashlib as _hl
         _sig = _hl.md5(src.read_bytes()).hexdigest() if src.exists() else ""
         _sigp = glb_path.with_suffix(".src.md5")

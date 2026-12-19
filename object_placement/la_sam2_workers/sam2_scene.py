@@ -328,6 +328,7 @@ def main():
     masks = np.array([b["_mask"] for b in boxes]) if boxes else np.zeros((0, h, w), bool)
     scores = np.array([b["_score"] for b in boxes])
 
+    masks_orig = masks.copy()
     if os.environ.get("SCENEWEAVE_SCENE_MASK_EXCLUSIVE", "1") == "1" and len(boxes) > 1:
         area = [int(m.sum()) for m in masks]
         claimed = np.zeros((h, w), bool)
@@ -341,6 +342,92 @@ def main():
             if before and lost / before > 0.05:
                 print(f"   [exclusive] {boxes[i]['label']}: -{lost / before:.0%} of its mask "
                       f"(overlapped by smaller objects)")
+    # Wall-mounted containers keep their contents.  A wall shelf / bookcase / cabinet
+    # is generated as ONE mesh from its image (image-to-3D on the inpainted crop), and
+    # nothing downstream places books or bottles back INTO a wall shelf, so carving
+    # them out left the bare boards (desk: the bookshelf mask was three slivers and the
+    # mesh came out as a flat lattice).  Items on such a container are folded into its
+    # mask and dropped as separate objects; their labels are kept as its "contents".
+    # SCENEWEAVE_WALL_KEEP_CONTENTS=0 turns this off.
+    if os.environ.get("SCENEWEAVE_WALL_KEEP_CONTENTS", "1") != "0" and len(boxes) > 1:
+        _CONT = ("shelf", "bookcase", "bookshelf", "rack", "cabinet", "cupboard", "niche",
+                 "display", "cubby", "ledge", "storage", "organizer", "organiser")
+        def _inside(a, c):
+            ix = max(0, min(a[2], c[2]) - max(a[0], c[0])); iy = max(0, min(a[3], c[3]) - max(a[1], c[1]))
+            return ix * iy / max((a[2] - a[0]) * (a[3] - a[1]), 1)
+        drop = set()
+        for ci, c in enumerate(boxes):
+            ct = f"{c['type']} {c['label']}".lower()
+            if c["level"] != "wall_mounted" or not any(k in ct for k in _CONT):
+                continue
+            cb = c["box_px"]; carea = max((cb[2] - cb[0]) * (cb[3] - cb[1]), 1)
+            # the same shelf found again at the furniture level is the same object
+            dup = [i for i, b in enumerate(boxes)
+                   if i != ci and i not in drop and b["level"] == "furniture"
+                   and any(k in f"{b['type']} {b['label']}".lower() for k in _CONT)
+                   and _inside(b["box_px"], cb) >= 0.6]
+            same = [c] + [boxes[i] for i in dup]
+            got = list(dup)
+            for i, b in enumerate(boxes):
+                if i == ci or i in drop or i in dup or b["level"] in ("wall_mounted", "ceiling"):
+                    continue
+                bb = b["box_px"]; sup = b.get("_sup")
+                on_c = any(sup is x for x in same)
+                # resting on a piece of furniture (a counter in front of the shelf) is not
+                # on the shelf, even when that furniture sits inside the shelf's box
+                on_other = sup is not None and not on_c and sup.get("level") != "wall_mounted"
+                if not on_c:
+                    if on_other or _inside(bb, cb) < 0.8:
+                        continue
+                    # no support recorded: it must also lie on the shelf's own SAM mask
+                    # (a small object on a counter in front sits inside the shelf's box only)
+                    _mi = masks_orig[i]
+                    if _mi.sum() and (_mi & masks_orig[ci]).sum() / _mi.sum() < 0.5:
+                        continue
+                    if b["level"] == "furniture":
+                        # only small pieces standing up on a shelf, not a floor piece in front
+                        if ((bb[2] - bb[0]) * (bb[3] - bb[1]) > 0.15 * carea
+                                or bb[3] > cb[3] - 0.05 * (cb[3] - cb[1])):
+                            continue
+                got.append(i)
+            for i in got:
+                masks[ci] |= masks_orig[i]
+                drop.add(i)
+            # The detector misses some of what is on a shelf (desk: the row of blue books
+            # had no box at all), so the shelf also takes what lies between its own
+            # boards: in each row, the span between its leftmost and rightmost pixel,
+            # minus every pixel that belongs to some other object.
+            if os.environ.get("SCENEWEAVE_WALL_FILL_BETWEEN", "1") != "0":
+                u = masks[ci] | masks_orig[ci]
+                fill = np.zeros_like(u)
+                for y in np.where(u.any(1))[0]:
+                    xs = np.where(u[y])[0]
+                    fill[y, xs[0]:xs[-1] + 1] = True
+                others = np.zeros_like(u)
+                for j, b in enumerate(boxes):
+                    if j != ci and j not in drop:
+                        others |= masks_orig[j]
+                x0, y0, x1, y1 = [int(v) for v in cb]
+                inb = np.zeros_like(u); inb[max(y0, 0):y1, max(x0, 0):x1] = True
+                add = fill & inb & ~others & ~u
+                if add.sum():
+                    masks[ci] |= add
+                    print(f"   [wall-contents] {c['label']}: +{int(add.sum())} px between its boards")
+            if not got:
+                continue
+            c["contents"] = [boxes[i]["label"] for i in got]
+            print(f"   [wall-contents] {c['label']}: keeps {len(got)} item(s) on it in its mesh: "
+                  + ", ".join(c["contents"][:12]) + (" ..." if len(got) > 12 else ""))
+        if drop:
+            keep = [i for i in range(len(boxes)) if i not in drop]
+            for b in boxes:
+                if b.get("_sup") is not None and any(b["_sup"] is boxes[i] for i in drop):
+                    b["_sup"] = None; b["support"] = None
+            boxes = [boxes[i] for i in keep]; masks = masks[keep]; scores = scores[keep]
+            for i, b in enumerate(boxes):
+                b["index"] = i
+            for b in boxes:
+                b["support"] = b["_sup"]["index"] if any(x is b.get("_sup") for x in boxes) else None
     json.dump({**{k: v for k, v in data.items() if k != "boxes"},
                "boxes": [{k: v for k, v in b.items() if not k.startswith("_")} for b in boxes]},
               open(os.path.join(os.path.dirname(os.path.abspath(args.boxes)),
@@ -350,6 +437,52 @@ def main():
     lvl_idx, counters = {}, {k: 0 for k in _DIRS}
     for b in boxes:
         lvl_idx[b["index"]] = counters[b["level"]]; counters[b["level"]] += 1
+
+    # Stable numbering on a re-segmentation (missing-object rounds): an object that
+    # was already there keeps its place in the order and new objects go to the end,
+    # so meshes/inpaints named segment_NN_<type> on disk are reused instead of the
+    # whole list shifting by one and every later object being rebuilt.  Matching is
+    # by level + type/label + box IoU > 0.5 against the previous segment_results.json.
+    # SCENEWEAVE_SEG_STABLE_INDEX=0 numbers in detection order as before.
+    if os.environ.get("SCENEWEAVE_SEG_STABLE_INDEX", "1") != "0":
+        def _iou_b(a, c):
+            ix = max(0, min(a[2], c[2]) - max(a[0], c[0])); iy = max(0, min(a[3], c[3]) - max(a[1], c[1]))
+            u = (a[2] - a[0]) * (a[3] - a[1]) + (c[2] - c[0]) * (c[3] - c[1]) - ix * iy
+            return ix * iy / max(u, 1)
+        for lvl in _DIRS:
+            pf = os.path.join(args.output_dir, _DIRS[lvl], "segment_results.json")
+            if not os.path.exists(pf):
+                continue
+            try:
+                prev = json.load(open(pf)).get("segments") or []
+            except Exception:
+                continue
+            cur = [b for b in boxes if b["level"] == lvl]
+            if not prev or not cur:
+                continue
+            pairs = []
+            for b in cur:
+                for p_ in prev:
+                    pb = p_.get("box_px")
+                    if not pb:
+                        continue
+                    same = _slug(b["type"]) == _slug(p_.get("type") or "") or \
+                        _slug(b["label"]) == _slug(p_.get("phrase") or "")
+                    iou = _iou_b(b["box_px"], pb)
+                    if same and iou > 0.5:
+                        pairs.append((iou, id(b), int(p_.get("index", p_.get("seg_index", 0)))))
+            pairs.sort(reverse=True)
+            prev_of, used = {}, set()
+            for iou, bid, pidx in pairs:
+                if bid in prev_of or pidx in used:
+                    continue
+                prev_of[bid] = pidx; used.add(pidx)
+            kept = sorted([b for b in cur if id(b) in prev_of], key=lambda b: prev_of[id(b)])
+            fresh = [b for b in cur if id(b) not in prev_of]
+            for k, b in enumerate(kept + fresh):
+                lvl_idx[b["index"]] = k
+            if fresh or any(lvl_idx[b["index"]] != prev_of[id(b)] for b in kept):
+                print(f"   [stable-index] {lvl}: {len(kept)} kept their order, {len(fresh)} new at the end")
 
     per = {k: [] for k in _DIRS}
     dets = []
@@ -382,15 +515,20 @@ def main():
                    "sam2_score": round(score, 4), "coverage": cov, "box_px": box,
                    "verify_verdict": b.get("verdict"), "mask_file": mask_file,
                    "canvas_file": canvas_file}
+            if b.get("contents"):
+                seg["contents"] = b["contents"]        # built into this mesh, not placed apart
             if lvl == "furniture":
                 crop_file = f"{stem}_crop.png"
                 _save_crop(image_np, box, os.path.join(seg_dir, crop_file))
                 seg["crop_file"] = crop_file
+        if b.get("attrs"):
+            seg["attrs"] = b["attrs"]                  # VLM-judged kind / properties
         per[lvl].append(seg)
         dets.append({"type": f"{lvl[0].upper()}:{ttype}", "box": box, "mask": mask})
         print(f"   [{lvl:12s} {k:2d}] {phrase:24s} sam2={score:.2f} cov={cov:.3f} → {stem}")
 
     for lvl, segs in per.items():
+        segs.sort(key=lambda sg: sg.get("index", sg.get("seg_index", 0)))   # file order = index order
         d = os.path.join(args.output_dir, _DIRS[lvl]); os.makedirs(d, exist_ok=True)
         types = [s.get("type") or s.get("phrase") for s in segs]
         rec = {"detected_types": types, "gdino_prompt": " . ".join(types),

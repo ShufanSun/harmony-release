@@ -31,12 +31,44 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import os
 import numpy as np
 
 _TABLE_TYPES = {"coffee_table", "coffee table", "cocktail_table"}
 _CHAIR_TYPES = {"chair", "armchair", "accent_chair", "lounge_chair"}
 _SOFA_TYPES  = {"sofa", "couch", "loveseat", "sectional", "sectional_sofa",
                 "corner_sofa", "l_sofa", "l_shaped_sofa"}
+
+# The sets above are only the fallback for objects without a VLM `kind`
+# (object_attrs.kind_in): with attrs, a sofa is kind "sofa", a coffee table is a
+# LOW kind "table", an accent chair is kind "chair" — whatever the free-text name.
+_NOT_COFFEE = ("side_table", "side table", "end_table", "end table", "nightstand",
+               "bedside", "console", "sofa_table", "sofa table")
+_NOT_ACCENT = ("stool", "bench", "ottoman", "pouf", "dining", "office", "bar_")
+
+
+def _tname(o) -> str:
+    return str(o.get("type", "")).lower()
+
+
+def _is_sofa(o) -> bool:
+    from object_placement.object_attrs import kind_in
+    return kind_in(o, ("sofa",), _SOFA_TYPES, skip_words=("sofa_table", "sofa table"))
+
+
+def _is_coffee_table(o) -> bool:
+    from object_placement.object_attrs import kind_in, flag
+    if any(w in _tname(o) for w in _NOT_COFFEE):
+        return False
+    _named = lambda x: any(w in _tname(x) for w in _TABLE_TYPES)
+    return kind_in(o, ("table",), _TABLE_TYPES) and bool(flag(o, "low", _named))
+
+
+def _is_accent_chair(o) -> bool:
+    from object_placement.object_attrs import kind_in
+    if any(w in _tname(o) for w in _NOT_ACCENT):
+        return False
+    return kind_in(o, ("chair",), _CHAIR_TYPES, skip_words=("wheelchair",))
 
 GAP_TABLE_M   = 0.30   # clearance between sofa front and table near edge
 MIN_CAM_CLEAR = 1.8    # chairs kept at least this far from the camera
@@ -116,7 +148,7 @@ def anchor_group(placements, cam, scene: Path,
     _attach_boxes(placements, scene)
     cam_pos = np.asarray(cam["position_m"], float)
 
-    sofa = max((o for o in placements if o.get("type") in _SOFA_TYPES),
+    sofa = max((o for o in placements if _is_sofa(o)),
                key=_footprint, default=None)
     if sofa is None:
         return
@@ -129,7 +161,7 @@ def anchor_group(placements, cam, scene: Path,
     s_depth = float(sofa.get("size_m", {}).get("depth_m", 0.8))
     s_box = sofa.get("box_px")
 
-    tables = [o for o in placements if o.get("type") in _TABLE_TYPES]
+    tables = [o for o in placements if _is_coffee_table(o)]
     central = None
     if tables and s_box is not None:
         cands = [o for o in tables
@@ -287,7 +319,7 @@ def anchor_group(placements, cam, scene: Path,
 
     tx, tz = float(t_pos_xz[0]), float(t_pos_xz[1])
     for o in placements:
-        if o.get("type") not in _CHAIR_TYPES:
+        if not _is_accent_chair(o):
             continue
         if o.get("wall_affinity") not in (None, "centre"):
             continue
@@ -306,6 +338,14 @@ def anchor_group(placements, cam, scene: Path,
 def _cap_heights(placements) -> None:
     for o in placements:
         cap = _MAX_H.get(o.get("type"))
+        # A type cap is a guess for when nothing better is known.  When the VLM
+        # measured this piece (converged size), its height wins: e.g. a work table
+        # labelled side_table would otherwise be cut to the side-table cap and stand
+        # lower than the desk beside it.
+        _v = o.get("_vlm_size_m")
+        if (cap and _v and o.get("_vlm_size_converged")
+                and os.environ.get("SCENEWEAVE_VLM_OVERRIDES_RULES", "1") != "0"):
+            cap = max(cap, 1.15 * float(_v[1]))
         s = o.get("size_m", {})
         h = s.get("height_m")
         if cap and h and h > cap + 1e-3:
@@ -546,6 +586,8 @@ def _vlm_resolve_collisions(placements, cam, scene: Path, room_w, room_d,
 
 
 # ── dining / meeting chair-group arrangement ─────────────────────────────────
+# Unused reference lists; arrange_chair_group() decides via _is_dining_table /
+# _is_dining_chair (VLM kind first, these names' rules as fallback).
 _DINING_TABLE_TYPES = {"dining_table", "dining table", "meeting_table",
                        "meeting table", "round_table", "round table", "table"}
 _DINING_CHAIR_TYPES = {"chair", "dining_chair", "dining chair", "armchair",
@@ -735,23 +777,31 @@ def arrange_chair_group(placements, cam, scene: Path, room_w: float,
     then arrange its chairs evenly around it (round → around the rim; rectangular
     → split on the long sides), every chair facing the table.  A chair whose mesh
     is missing borrows a sibling chair's GLB from the same group."""
+    from object_placement.object_attrs import attrs as _attrs, flag as _flag
+
     def _is_dining_table(o):
         t = str(o.get("type", "")).lower().replace("_", " ")
-        if "table" not in t:
-            return False
         if any(x in t for x in ("coffee", "side", "end", "console",
                                  "nightstand", "cocktail", "tv", "bedside")):
             return False
-        return ("dining" in t or "meeting" in t or "round" in t or t.strip() == "table")
+        def _named(x):
+            return ("dining" in t or "meeting" in t or "round" in t or t.strip() == "table")
+        k = _attrs(o).get("kind")
+        if k:   # VLM kind: any table that is not low (a low table is a coffee table)
+            return k == "table" and not _flag(o, "low", lambda x: not _named(x))
+        return "table" in t and _named(o)
 
     def _is_dining_chair(o):
         t = str(o.get("type", "")).lower()
-        if "chair" not in t:
+        k = _attrs(o).get("kind")
+        if not (k == "chair" if k else "chair" in t):
             return False
         # Exclude lounge/wicker/recliner seating: these belong to a separate
         # (e.g. "foreground lounge") group and must not be absorbed into the
-        # dining-table arrangement, displacing real dining chairs.
-        if any(x in t for x in ("lounge", "wicker", "recliner", "rocking", "papasan")):
+        # dining-table arrangement, displacing real dining chairs.  Stools,
+        # benches and ottomans share kind "chair" but are not set around a table.
+        if any(x in t for x in ("lounge", "wicker", "recliner", "rocking", "papasan",
+                                "stool", "bench", "ottoman", "pouf")):
             return False
         return True   # dining/side/office/armchair around a dining table
 

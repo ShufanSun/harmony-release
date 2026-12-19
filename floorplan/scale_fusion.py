@@ -29,6 +29,19 @@ from PIL import Image, ImageDraw
 _FLOOR_TYPES_SKIP = ("rug", "carpet", "mat", "curtain", "painting", "art", "mirror", "window",
                      "door", "tv", "television", "pendant", "chandelier", "ceiling",
                      "pillow", "cushion", "throw", "blanket", "towel", "bag")
+
+
+def _skip_height_vote(s: dict, t: str) -> bool:
+    """Rugs, wall/ceiling things and items resting on other furniture do not vote:
+    the segment's VLM attrs (kind rug/wall_item, or on_floor false) catch names the
+    type-name list above misses; the list still applies (it is the only test for
+    segments without attrs)."""
+    a = s.get("attrs") if isinstance(s.get("attrs"), dict) else {}
+    if a.get("kind") in ("rug", "wall_item") or a.get("on_floor") is False:
+        return True
+    return any(k in t for k in _FLOOR_TYPES_SKIP)
+
+
 _CAM_H = (1.3, 0.25)       # metres, sigma in log-space-ish weight
 _CEIL_H = (2.7, 0.15)
 
@@ -111,7 +124,7 @@ def _vlm_heights(photo: Image.Image, segs: list[dict], outdoor: bool = False) ->
                "\nFor EACH number give the object's real overall HEIGHT in metres (ground to its top), "
                "as this specific object would measure: judge its type and proportions against typical "
                "sizes (sedan ~1.45, hatchback ~1.5, SUV ~1.7, van ~1.9-2.0, bench ~0.8, bollard ~0.9-1.0, "
-               "parking-ticket kiosk / booth ~2.3-2.6, adult person ~1.7).  Skip trees, street lamps, "
+               "kiosk / booth ~2.3-2.6, adult person ~1.7).  Skip trees, street lamps, "
                "buildings and anything whose real height varies a lot, and anything whose top is cut off "
                "by the photo edge.\nRespond with ONLY a JSON array: [{\"i\": 0, \"h\": 1.45}, ...]")
     else:
@@ -120,7 +133,7 @@ def _vlm_heights(photo: Image.Image, segs: list[dict], outdoor: bool = False) ->
            "as this specific object would measure: judge its style and proportions against typical "
            "sizes (dining chair ~0.9-1.0, sofa ~0.8-0.9, bed incl. headboard ~1.0-1.3, coffee table "
            "~0.4-0.5, wardrobe ~2.0-2.4, floor lamp ~1.5-1.8).  Skip an object whose top is cut off "
-           "by the photo edge.\nRespond with ONLY a JSON array: [{\"i\": 0, \"h\": 0.85}, ...]")
+           "by the photo edge.  Also say whether it STANDS ON THE FLOOR itself (\"f\": true) or rests on, hangs from or is mounted to something else (\"f\": false), judged from the photo.\nRespond with ONLY a JSON array: [{\"i\": 0, \"h\": 0.85, \"f\": true}, ...]")
     payload = {"model": "gpt-5.5", "max_tokens": 800, "messages": [{"role": "user", "content": [
         {"type": "text", "text": txt},
         {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode()}}]}]}
@@ -128,6 +141,10 @@ def _vlm_heights(photo: Image.Image, segs: list[dict], outdoor: bool = False) ->
         r = vlm_post(payload, timeout=600); r.raise_for_status()
         raw = r.json()["choices"][0]["message"]["content"]
         arr = json.loads(re.search(r"\[[\s\S]*\]", raw).group())
+        by_i = {int(s["index"]): s for s in segs}
+        for a in arr:
+            if isinstance(a, dict) and isinstance(a.get("f"), bool) and int(a.get("i", -1)) in by_i:
+                by_i[int(a["i"])]["_vlm_on_floor"] = a["f"]
         return {int(a["i"]): float(a["h"]) for a in arr if isinstance(a, dict) and "h" in a}
     except Exception as e:
         print(f"[scale] VLM height call failed: {e}")
@@ -149,6 +166,8 @@ def estimate(run: str | Path, photo: str | Path | None = None, verbose: bool = T
             t = str(s.get("type") or s.get("phrase") or "").lower()
             if any(k in t for k in _FLOOR_TYPES_SKIP) or not s.get("mask_file"):
                 continue
+            # still masked out of the room-surface points, but does not vote
+            s["_no_vote"] = _skip_height_vote(s, t)
             mp = run / "furniture" / "segmented" / s["mask_file"]
             if mp.exists():
                 s["_mask"] = np.array(Image.open(mp).convert("L")) > 127
@@ -156,28 +175,63 @@ def estimate(run: str | Path, photo: str | Path | None = None, verbose: bool = T
         if segs:
             obj_union = np.any([s["_mask"] for s in segs], axis=0)
     P, k, (h, w) = _vggt_points_in_room(run, cam, lo, hi, obj_union)
+    # Heights are measured from VGGT's OWN floor, not from our box's floor plane: the
+    # two disagree by the fit error (a VGGT floor 0.2 m below the box floor makes low
+    # pieces measure far too short, every piece votes "bigger" and the room is
+    # scaled up several times).  Floor level = median
+    # height of the VGGT points at object-free pixels where our box shows floor.
+    floor_y = float(lo[1])
+    if os.environ.get("SCENEWEAVE_SCALE_FLOOR_REF", "1") != "0":
+        try:
+            T_, D_, pos_ = _room_depth(cam, lo, hi, h, w)
+            Pb = pos_ + np.where(np.isfinite(T_), T_, 0)[..., None] * D_
+            fl = np.isfinite(T_) & (np.abs(Pb[..., 1] - lo[1]) < 0.02) & np.isfinite(P[..., 1])
+            if obj_union is not None:
+                fl &= ~(np.array(Image.fromarray(obj_union.astype(np.uint8) * 255).resize((w, h))) > 0)
+            if fl.sum() > 200:
+                floor_y = float(np.median(P[..., 1][fl]))
+                if verbose:
+                    print(f"[scale] VGGT floor {floor_y - float(lo[1]):+.3f} m from the box floor "
+                          f"({int(fl.sum())} px)")
+        except Exception:
+            floor_y = float(lo[1])
     if segs:
         ph = Image.open(photo or next(run.glob("*.png"))).convert("RGB")
         heights = _vlm_heights(ph, segs, outdoor=_outdoor(run))
         for s in segs:
+            t_ = str(s.get("type") or s.get("phrase") or "").lower()
             hv = heights.get(int(s["index"]))
-            if not hv or hv <= 0.1:
+            if s.get("_no_vote") or not hv or hv <= 0.1:
                 continue
             m = np.array(Image.fromarray(s["_mask"].astype(np.uint8) * 255).resize((w, h))) > 0
             if m[0].any() or m.sum() < 30:            # top cut by the frame / too small
                 continue
+            # cut off at a side or the bottom along much of its extent (e.g. a
+            # floor lamp at the image edge: its visible part is a fraction of it)
+            ys_, xs_ = np.nonzero(m)
+            _hh = ys_.max() - ys_.min() + 1; _ww = xs_.max() - xs_.min() + 1
+            if (m[:, 0].sum() > 0.2 * _hh or m[:, -1].sum() > 0.2 * _hh
+                    or m[-1].sum() > 0.2 * _ww):
+                if verbose:
+                    print(f"[scale] {s.get('type')}: cut off by the frame — no vote")
+                continue
             y = P[..., 1][m]; y = y[np.isfinite(y)]
             if len(y) < 30:
                 continue
-            top = float(np.percentile(y, 97)) - float(lo[1])
-            bot = float(np.percentile(y, 0.5)) - float(lo[1])   # thin legs: lowest few points
+            top = float(np.percentile(y, 97)) - floor_y
+            bot = float(np.percentile(y, 0.5)) - floor_y   # thin legs: lowest few points
             # floor-standing only: an item resting on other furniture (pillows on a
             # sofa) has its base well above the floor and measures the sofa, not itself
-            if top > 0.05 and bot < 0.3 * top:
+            # Furniture that always stands on the floor votes with its top height even
+            # when VGGT only sees its top (dark or thin legs: the points in the mask
+            # can be all top surface, so bot ~ top and the piece would not vote; the
+            # room would then be scaled from the camera height alone).
+            _fs = s.get("_vlm_on_floor") is True      # the VLM judged it from the photo
+            if top > 0.05 and (bot < 0.3 * top or (_fs and top > 0.15)):
                 # low objects (coffee tables) turn a few cm of noise into a big ratio
                 votes.append((f"obj:{s.get('type')}", hv / top, 1.0 if hv >= 0.6 else 0.4))
     # camera height
-    camh = float(cam["position_m"][1]) - float(lo[1])
+    camh = float(cam["position_m"][1]) - floor_y
     if camh > 0.1 and _outdoor(run):
         # outdoor photos are taken from anywhere (street level to a balcony): a weak
         # prior only, used when no object can vote
@@ -217,7 +271,7 @@ def estimate(run: str | Path, photo: str | Path | None = None, verbose: bool = T
     # to hurt as help (3D-FRONT test: rooms already within 10% got worse)
     if abs(np.log(s)) < np.log(float(os.environ.get("SCENEWEAVE_SCALE_DEADBAND", "1.08"))):
         s = 1.0
-    res = {"scale": round(s, 4), "raw_scale": round(raw, 4), "votes": [(n, round(float(v), 3), w_) for n, v, w_ in votes], "k": k}
+    res = {"scale": round(s, 4), "raw_scale": round(raw, 4), "floor_offset_m": round(floor_y - float(lo[1]), 4), "votes": [(n, round(float(v), 3), w_) for n, v, w_ in votes], "k": k}
     if verbose:
         print(f"[scale] fused room scale ×{s:.3f} from {len(votes)} cue(s): "
               + ", ".join(f"{n}={v:.2f}" for n, v, _ in votes))

@@ -2,15 +2,15 @@
 
 The floor-first calibration pins ONE back-wall corner to one VGGT pixel; the
 other corner and the floor/ceiling line angles are left to whatever the room
-dimensions and camera happen to give (bathroom: one corner aligned, the other
-far off; 3D-FRONT 004286: the floor lines at a visibly different angle).  When
+dimensions and camera happen to give (one corner aligned, the other far off;
+3D-FRONT 004286: the floor lines at a visibly different angle).  When
 its side heuristic picks the wrong corner the whole camera is turned onto it.
 
 This module instead:
   * keeps VGGT's estimated frame — yaw/pitch from the Manhattan axes and the FOV
     from VGGT's intrinsics (on 3D-FRONT rooms VGGT's pitch was within 0.6 deg,
     yaw ~1 deg, FOV ~2 deg of GT); the FOV is freed only if the fit with it is
-    clearly bad (the Mathes bathroom: VGGT 44 deg vs a ~70 deg photo);
+    clearly bad (VGGT can underestimate a wide-angle photo's FOV by ~25 deg);
   * maps VGGT's box axes onto the mesh walls the way Stage 1 named them (of the
     four horizontal mappings, the one whose camera direction is closest to the
     Stage-1 camera's), so "back"/"left"/"right" keep their Stage-1 meaning and
@@ -54,11 +54,10 @@ def _project_render(pt: np.ndarray, pos: np.ndarray, fwd: np.ndarray,
 def _outer_planes(res: dict, vggt_dir, frac: float = 0.2, subsample: int = 4) -> dict:
     """Check every room plane against VGGT's surface points and re-pick it if needed.
 
-    estimate_manhattan returns 6 planes even for surfaces it never saw: in the Mathes
-    desk photo the ceiling is out of frame and its "ceiling" was a bookshelf shelf
-    BELOW the camera; in the bathroom it sat at camera height.  Corners and lines
-    built from such a plane drag the fitted room into nonsense (a ceiling line across
-    the chalkboard).  So each side of each axis is:
+    estimate_manhattan returns 6 planes even for surfaces it never saw: when the
+    ceiling is out of frame its "ceiling" can be a shelf BELOW the camera, or sit at
+    camera height.  Corners and lines built from such a plane drag the fitted room
+    into nonsense (a ceiling line across the back wall).  So each side of each axis is:
       * observed  — there is a well-supported peak of axis-aligned points beyond the
         camera on that side; the plane is the OUTERMOST such peak (furniture fronts
         and table tops sit inside the room, never beyond its walls/floor), never

@@ -1,4 +1,4 @@
-"""Canonical axes for flat generated meshes (12-18, user).
+"""Canonical axes for flat generated meshes.
 
 A generated mesh of a flat thing (mirror, framed board, wall shelf panel, TV) can
 come out rotated or leaning: Hunyuan works from a perspective crop.  For a flat
@@ -21,6 +21,41 @@ from pathlib import Path
 import numpy as np
 
 
+def bake_transform(scene, T):
+    """Apply a 4x4 transform to the VERTEX DATA of every mesh in a trimesh Scene and
+    return a new Scene whose node transforms are identity.  Scene.apply_transform
+    only changes the scene graph's node transform: consumers that read
+    geometry.vertices directly (save_placed_geometry, render paths) then see the
+    untransformed mesh while others see the rotated one (desk counter turned 90 deg).
+    Textures/materials are kept (Scene.dump copies each mesh with its visual)."""
+    import trimesh
+    meshes = scene.dump() if isinstance(scene, trimesh.Scene) else [scene]
+    out = trimesh.Scene()
+    for i, m in enumerate(meshes):
+        m = m.copy()
+        m.apply_transform(T)
+        out.add_geometry(m, geom_name=f"geometry_{i}")
+    return out
+
+
+def bake_node_transforms(glb_path) -> bool:
+    """Rewrite a GLB whose scene graph carries non-identity node transforms so the
+    transforms live in the vertex data (older canonicalized meshes were rotated only
+    through the node transform, which readers of geometry.vertices ignore)."""
+    import trimesh
+    p = Path(glb_path)
+    try:
+        scene = trimesh.load(str(p), force="scene")
+        if all(np.allclose(scene.graph.get(n)[0], np.eye(4), atol=1e-7) for n in scene.graph.nodes_geometry):
+            return False
+        p.write_bytes(bake_transform(scene, np.eye(4)).export(file_type="glb"))
+        print(f"  [canon] {p.name}: node transform baked into the vertices")
+        return True
+    except Exception as e:
+        print(f"  [canon] {p.name}: bake skipped ({e})")
+        return False
+
+
 def _rect_angle(xy: np.ndarray) -> float:
     import cv2
     (_, _), (_, _), ang = cv2.minAreaRect((xy * 1000).astype(np.float32))
@@ -32,6 +67,7 @@ def canonicalize_flat(glb_path: str | Path, max_flat: float = 0.25, verbose: boo
         return False
     import trimesh
     p = Path(glb_path)
+    bake_node_transforms(p)
     scene = trimesh.load(str(p), force="scene")
     try:
         V = np.vstack([g.vertices @ T[:3, :3].T + T[:3, 3]
@@ -70,7 +106,7 @@ def canonicalize_flat(glb_path: str | Path, max_flat: float = 0.25, verbose: boo
             print(f"  [canon] {p.name}: already canonical")
         return False
     T = np.eye(4); T[:3, :3] = R; T[:3, 3] = -R @ c + c
-    scene.apply_transform(T)
+    scene = bake_transform(scene, T)
     p.write_bytes(scene.export(file_type="glb"))
     if verbose:
         print(f"  [canon] {p.name}: flat (thin/mid {ext[0]/ext[1]:.2f}) — rotated {ang:.1f}° "
@@ -95,7 +131,7 @@ def fix_front(glb_path: str | Path, ref_img: str | Path, phrase: str, verbose: b
         scene = trimesh.load(str(p), force="scene")
         c = scene.bounds.mean(0)
         T = np.eye(4); T[0, 0] = T[2, 2] = -1.0; T[:3, 3] = [2 * c[0], 0.0, 2 * c[2]]
-        scene.apply_transform(T)
+        scene = bake_transform(scene, T)
         p.write_bytes(scene.export(file_type="glb"))
         if verbose:
             print(f"  [canon] {p.name}: front was the -Z side — turned 180° so it faces the room")

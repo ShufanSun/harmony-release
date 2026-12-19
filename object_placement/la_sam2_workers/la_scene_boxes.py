@@ -62,7 +62,7 @@ _DECOR_TYPES = ["monitor", "laptop", "table lamp", "books", "pillow", "vase",
                 "basket", "bottle", "box", "sculpture"]
 _STRUCTURAL = {"wall", "walls", "ceiling", "floor", "room"}
 
-# Outdoor mode (12-18; set by segmentation_la_sam2.run_scene from scene_mode): no
+# Outdoor mode (set by segmentation_la_sam2.run_scene from scene_mode): no
 # walls or ceiling — everything stands on the ground ("furniture") or rests on
 # something that does ("decoration").
 OUTDOOR = os.environ.get("SCENEWEAVE_SCENE_OUTDOOR") == "1"
@@ -139,8 +139,11 @@ For EACH numbered box decide:
   name:  the best short name for that object (may differ from the label)
   level: "furniture" (stands on the ground), "decoration" (rests on another object)
          or "background" (a whole building)
+{attr_fields}
 Respond with ONLY a JSON array with one entry per box:
-[{{"i": 0, "keep": true, "name": "car", "level": "furniture"}}, ...]"""
+[{{"i": 0, "keep": true, "name": "car", "level": "furniture", "kind": "vehicle", "on_floor": true,
+  "against_wall": false, "square_to_room": false, "round": false, "holds_items": false,
+  "has_front": true, "low": false}}, ...]"""
 
 _CLASSIFY = """This indoor photo has numbered boxes drawn on it. Each box is a candidate
 object proposed by a detector, with the detector's label(s):
@@ -156,8 +159,24 @@ For EACH numbered box decide:
   level: "wall_mounted" (attached to a wall), "ceiling" (hangs from/mounted on the
          ceiling), "furniture" (stands on the floor) or "decoration" (rests on a
          piece of furniture)
+{attr_fields}
 Respond with ONLY a JSON array with one entry per box:
-[{{"i": 0, "keep": true, "name": "sofa", "level": "furniture"}}, ...]"""
+[{{"i": 0, "keep": true, "name": "sofa", "level": "furniture", "kind": "sofa", "on_floor": true,
+  "against_wall": true, "square_to_room": true, "round": false, "holds_items": false,
+  "has_front": true, "low": false}}, ...]"""
+
+
+# Per-object attributes asked in the same classify call (object_placement/object_attrs):
+# a fixed kind plus yes/no properties, judged from the photo, so later stages need
+# not guess them from the free-text name.
+try:
+    sys.path.insert(1, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..")))
+    from object_placement.object_attrs import PROMPT_FIELDS as _ATTR_FIELDS, clean as _attrs_clean
+    _ATTR_FIELDS = "Also give, for each kept box:\n" + _ATTR_FIELDS
+except Exception:                                   # standalone run without the repo
+    _ATTR_FIELDS = ""
+    def _attrs_clean(r):
+        return {}
 
 
 def _b64(img):
@@ -284,9 +303,8 @@ def main():
         print(f"[scene-boxes] detect group {g0 // _G}: {len(b)} boxes  ({grp})")
     # Re-ask, one at a time, every type the detector skipped silently (neither a box
     # nor an explicit "absent").  With a long list LocateAnything answers only some
-    # types: the Mathes living room's rug ("carpet"/"rug" were in the list) came back
-    # with no box and no absent, and the rug was lost; the desk lost its bookcase the
-    # same way.  A single-type query is cheap and grounds far more reliably.
+    # types: an object in the list can come back with no box and no absent, and is
+    # then lost.  A single-type query is cheap and grounds far more reliably.
     if os.environ.get("SCENEWEAVE_LA_REQUERY", "1") == "1":
         def _n(x):
             return re.sub(r"[^a-z]", "", str(x).lower())
@@ -294,8 +312,7 @@ def main():
         _answered = _boxed | {_n(a_) for a_ in absent}
         _miss = [t for t in vocab if _n(t) not in _answered]
         # An item the VLM inventory SAW but the grouped query called "absent" is a
-        # detector miss, not an absence: the Mathes living room's rug was listed
-        # by the inventory and came back absent.  Re-ask it alone, with synonyms.
+        # detector miss, not an absence.  Re-ask it alone, with synonyms.
         _SYNS = {"rug": ["carpet", "area rug"], "carpet": ["rug"], "curtain": ["drape"],
                  "tv": ["television"], "plant": ["potted plant"]}
         for it in inventory:
@@ -322,8 +339,8 @@ def main():
         print(f"[scene-boxes] re-asked {len(_miss)} silently skipped types → {_got} more boxes")
     # ── 2b. inventory items the detector never boxed: let the VLM draw the box ──
     # LocateAnything sometimes cannot ground a large floor-covering object at all
-    # (the Mathes living room's rug: no box for "rug", "carpet" or "area rug" while
-    # the inventory lists it).  The VLM that listed it gives its box; SAM2 refines.
+    # (no box for "rug", "carpet" or "area rug" while the inventory lists it).
+    # The VLM that listed it gives its box; SAM2 refines.
     if not args.no_verify and os.environ.get("SCENEWEAVE_INV_VLM_BOX", "1") == "1":
         def _nn(x):
             return re.sub(r"[^a-z]", "", str(x).lower())
@@ -432,8 +449,9 @@ def main():
             part = idx[c0:c0 + args.chunk]
             listing = "\n".join(f"  {i}: {' / '.join(boxes[i]['alt_labels'])}" for i in part)
             res = _vlm_json((_CLASSIFY_OUT if OUTDOOR else _CLASSIFY).format(
-                                listing=listing, inventory=inv_txt),
-                            _draw_numbered(img, boxes, part), 2500) or []
+                                listing=listing, inventory=inv_txt,
+                                attr_fields=_ATTR_FIELDS),
+                            _draw_numbered(img, boxes, part), 4500) or []
             got = {int(r["i"]): r for r in res if isinstance(r, dict) and "i" in r
                    and str(r["i"]).lstrip("-").isdigit()}
             for i in part:
@@ -445,6 +463,9 @@ def main():
                     boxes[i]["label"] = str(r["name"]).lower().strip()
                 if r.get("level") in LEVELS:
                     boxes[i]["level"] = r["level"]
+                _a = _attrs_clean(r)
+                if _a:
+                    boxes[i]["attrs"] = _a
                 if OUTDOOR and boxes[i]["level"] in ("wall_mounted", "ceiling"):
                     boxes[i]["level"] = "furniture"
                 if OUTDOOR and _BG_RE.search(boxes[i]["label"]):
@@ -452,11 +473,68 @@ def main():
     for b in boxes:
         print(f"   {b['label']:22s} {b['level']:13s} {b['verdict']:10s} "
               f"{'keep' if b['verdict'] != 'NO' else 'DROP'}  labels={b['alt_labels']}")
+    # ── 4-. crop re-check: an inventory object the classifier rejected on the full
+    # photo (small box among dozens of numbered boxes: the speaker in a TV-cabinet
+    # shelf, a deer statue, a plant) gets a second look on its own enlarged crop;
+    # the VLM keeps it and tightens the box if it sees the object there.
+    # SCENEWEAVE_SCENE_CROP_RECHECK=0 turns this off.
+    if not args.no_verify and os.environ.get("SCENEWEAVE_SCENE_CROP_RECHECK", "1") != "0":
+        _nn2 = lambda x: re.sub(r"[^a-z]", "", str(x).lower())
+        _re_junk = re.compile(r"\b(no single|not an? object|group|strip|section|part of|duplicate|"
+                              r"several|multiple|row of|cluster|background)\b")
+        _inv_nn = {_nn2(str(it["name"]).lower().strip()) for it in inventory}
+        _kept_bx = [b["box_px"] for b in boxes if b["verdict"] != "NO"]
+        for b in boxes:
+            if b["verdict"] != "NO":
+                continue
+            if not (b.get("_vlm_box") or _nn2(b["label"]) in _inv_nn
+                    or any(_nn2(a) in _inv_nn for a in b.get("alt_labels", []))):
+                continue
+            if any(_iou(b["box_px"], k) > 0.5 for k in _kept_bx):
+                continue                      # a duplicate of a box that was kept
+            x1, y1, x2, y2 = b["box_px"]
+            if (x2 - x1) * (y2 - y1) > 0.12 * w * h and b.get("level") == "decoration":
+                continue                      # a frame-wide "decoration" box is a bad box, not a missed object
+            pw, ph = max(48, int(0.4 * (x2 - x1))), max(48, int(0.4 * (y2 - y1)))
+            cx1, cy1, cx2, cy2 = max(0, x1 - pw), max(0, y1 - ph), min(w, x2 + pw), min(h, y2 + ph)
+            crop = img.crop((cx1, cy1, cx2, cy2))
+            f = max(1.0, 448.0 / max(crop.size))
+            if f > 1.0:
+                crop = crop.resize((int(crop.width * f), int(crop.height * f)))
+            # Ask with the inventory's own name(s), not the classifier's rename: a
+            # rejected box renamed "strip across tv cabinet and plant (no single
+            # object)" was rescued because its detector label was "small plant".
+            if _re_junk.search(b["label"]):
+                continue
+            names = [a for a in b.get("alt_labels", []) if _nn2(a) in _inv_nn][:2] \
+                or ([b["label"]] if _nn2(b["label"]) in _inv_nn else []) \
+                or [a for a in b.get("alt_labels", [])][:1] or [b["label"]]
+            res = _vlm_json(
+                "This is an enlarged crop (%d x %d pixels) of a room photo. Is there a real "
+                "%s visible in it (an object of its own, not a reflection, a picture of one or "
+                "part of a bigger object)? Respond with ONLY a JSON array with one element: "
+                "[{\"present\": true or false, \"name\": \"what it is\", "
+                "\"box\": [x1, y1, x2, y2]}] with the box tight around that object in crop pixels."
+                % (crop.width, crop.height, " / ".join(names)), crop, 400) or []
+            r = res[0] if res and isinstance(res[0], dict) else {}
+            if r.get("present") is True:
+                bx = r.get("box")
+                if isinstance(bx, list) and len(bx) == 4:
+                    bx = [cx1 + v / f for v in (bx[0], bx[1], bx[2], bx[3])]
+                    bx = [int(max(cx1, bx[0])), int(max(cy1, bx[1])), int(min(cx2, bx[2])), int(min(cy2, bx[3]))]
+                    if bx[2] - bx[0] > 4 and bx[3] - bx[1] > 4:
+                        b["box_px"] = bx
+                b["verdict"] = "YES"; b["_crop_rescued"] = True
+                _nm = str(r.get("name") or "").lower().strip()
+                b["label"] = _nm if (_nm and len(_nm.split()) <= 3 and not _re_junk.search(_nm)) \
+                    else names[0]                 # keep a short, real object name
+                _kept_bx.append(b["box_px"])
+                print(f"   crop re-check: {b['label']!r} is there → keep {b['box_px']}")
     boxes = [b for b in boxes if b["verdict"] != "NO" or b.get("_hint")]
 
     # ── 4a. pillows / cushions / throws on a sofa, bed or chair are part of it ──
-    # (user 12-18: easier to make them part of the furniture than separate objects;
-    # dropping their boxes lets the seat's SAM2 mask keep those pixels)
+    # (simpler to make them part of the furniture than separate objects; dropping
+    # their boxes lets the seat's SAM2 mask keep those pixels)
     _SOFT = re.compile(r"\b(pillow|cushion|throw|blanket|bolster)s?\b")
     _SEAT = re.compile(r"\b(sofa|couch|loveseat|sectional|bed|armchair|chair|bench|daybed|ottoman)\b")
     def _inside(a, b):
@@ -490,8 +568,62 @@ def main():
                 boxes[i]["level"] = "decoration"; break
 
     # ── 5. decoration supports (geometry) ────────────────────────────────────
-    furn_ids = [i for i, b in enumerate(boxes) if b["level"] == "furniture"]
     ov_min = float(os.environ.get("SCENEWEAVE_DECO_OV_MIN", "0.15"))
+
+    def _best_support(b, furn_ids):
+        best, best_ov = None, 0.0
+        for j in furn_ids:
+            ov = _base_overlap(b["box_px"], boxes[j]["box_px"])
+            fx = boxes[j]["box_px"]; bx = b["box_px"]
+            hcov = max(0, min(bx[2], fx[2]) - max(bx[0], fx[0])) / max(1, bx[2] - bx[0])
+            tol = 0.25 * max(1, fx[3] - fx[1])
+            if ov < ov_min and hcov >= 0.6 and (fx[1] - tol) <= bx[3] <= fx[3]:
+                ov = ov_min
+            if ov > best_ov:
+                best, best_ov = j, ov
+        return best if best_ov >= ov_min else None
+
+    # A decoration with no furniture box under it usually stands on furniture the
+    # detector missed (the second desk under the chalkboard: its globe, jug and
+    # bottles were dropped or turned into floor furniture). Ask the VLM, on the
+    # numbered photo, what each one rests on and where that furniture is, and add
+    # the furniture it names with its own box. SCENEWEAVE_SCENE_SUPPORT_ASK=0 off.
+    _fids0 = [i for i, b in enumerate(boxes) if b["level"] == "furniture"]
+    _orph = [i for i, b in enumerate(boxes) if b["level"] == "decoration"
+             and _best_support(b, _fids0) is None
+             and not any(_iou(b["box_px"], boxes[j]["box_px"]) > 0.85 for j in _fids0)]
+    if _orph and not args.no_verify and os.environ.get("SCENEWEAVE_SCENE_SUPPORT_ASK", "1") != "0":
+        listing = "\n".join(f"  {i}: {boxes[i]['label']}" for i in _orph)
+        known = ", ".join(sorted({boxes[j]['label'] for j in _fids0})) or "none"
+        res = _vlm_json(
+            "This photo is %d x %d pixels and has numbered boxes on small objects:\n%s\n"
+            "Furniture already found: %s.\nFor each numbered object say what it rests on. If "
+            "that is furniture (a table, desk, counter, shelf, cabinet...) give the furniture's "
+            "name and a bounding box, in photo pixels, around the WHOLE piece of furniture. "
+            "Use \"floor\" if it stands on the floor. Respond with ONLY a JSON array: "
+            "[{\"i\": 3, \"rests_on\": \"wooden desk\", \"box\": [x1, y1, x2, y2]}]."
+            % (w, h, listing, known), _draw_numbered(img, boxes, _orph), 1500) or []
+        added = []
+        for r in res:
+            if not isinstance(r, dict):
+                continue
+            on = str(r.get("rests_on", "")).lower().strip(); bx = r.get("box")
+            if not on or on == "floor" or not (isinstance(bx, list) and len(bx) == 4):
+                continue
+            bx = [int(max(0, bx[0])), int(max(0, bx[1])), int(min(w, bx[2])), int(min(h, bx[3]))]
+            if bx[2] - bx[0] < 8 or bx[3] - bx[1] < 8:
+                continue
+            if any(_iou(bx, c["box_px"]) > 0.5 for c in boxes if c.get("level") != "_drop"):
+                continue                      # already a box (furniture, or a wall shelf it sits on)
+            if len(on.split()) > 3:
+                on = " ".join(on.split()[-2:])   # 'the long rustic wooden desk' -> 'wooden desk'
+            boxes.append({"label": on, "box_px": bx, "level": "furniture", "verdict": "YES",
+                          "alt_labels": [on], "_vlm_box": True, "_support_ask": True})
+            added.append(len(boxes) - 1)
+            print(f"   support ask: {boxes[r['i']]['label'] if str(r.get('i','')).isdigit() and int(r['i']) < len(boxes) else '?'!s} "
+                  f"rests on undetected {on!r} → furniture box {bx}")
+
+    furn_ids = [i for i, b in enumerate(boxes) if b["level"] == "furniture"]
     for b in boxes:
         b["support"] = None
         if b["level"] != "decoration":
@@ -519,8 +651,8 @@ def main():
         else:
             b["support"] = best
     # No decoration budget by default: every visible object the scene holds is kept
-    # (a 12-item cap dropped both drink cans and three plants from the Mathes living
-    # room).  SCENEWEAVE_DECO_MAX=N > 0 still bounds meshing cost when wanted.
+    # (a fixed cap silently dropped small visible items).  SCENEWEAVE_DECO_MAX=N > 0
+    # still bounds meshing cost when wanted.
     _MAX = int(os.environ.get("SCENEWEAVE_DECO_MAX", "0")) or 10 ** 9
     decos = sorted([i for i, b in enumerate(boxes) if b["level"] == "decoration"],
                    key=lambda i: -(boxes[i]["box_px"][2] - boxes[i]["box_px"][0])
@@ -545,7 +677,7 @@ def main():
                           "level": lvl, "box_px": [int(v) for v in b["box_px"]],
                           "verdict": b["verdict"], "alt_labels": b["alt_labels"],
                           "support": remap.get(b["support"]) if b["support"] is not None
-                          else None})
+                          else None, **({"attrs": b["attrs"]} if b.get("attrs") else {})})
     counts = {l: sum(1 for b in out_boxes if b["level"] == l) for l in LEVELS}
     out = {"image": os.path.abspath(args.image), "image_size": [w, h],
            "inventory": inventory, "absent": sorted(set(absent)), "boxes": out_boxes}

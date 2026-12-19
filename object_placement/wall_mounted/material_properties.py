@@ -175,6 +175,15 @@ def run(output_dir: str | Path, verbose: bool = True) -> dict:
     obj_dir = wm / "objects"
     materials: dict[str, dict] = {}
     print(f"[material] estimating PBR materials for {len(segs)} wall object(s) …")
+    # the calls are independent: ask them together first (answers land in the VLM
+    # cache, object_placement/_vlm_cache.py), then the loop below reads them back
+    _jobs = [(inpaint_dir / s["inpaint_file"], s.get("type", "other")) for s in segs
+             if s.get("inpaint_file") and (inpaint_dir / s["inpaint_file"]).exists()]
+    if len(_jobs) > 1 and __import__("os").environ.get("SCENEWEAVE_VLM_CACHE", "1") != "0":
+        from concurrent.futures import ThreadPoolExecutor
+        _nw = max(1, int(__import__("os").environ.get("SCENEWEAVE_VLM_PARALLEL", "4")))
+        with ThreadPoolExecutor(_nw) as ex:
+            list(ex.map(lambda j: estimate_material(*j), _jobs))
     for s in segs:
         idx, otype = s.get("index"), s.get("type", "other")
         inpaint_file = s.get("inpaint_file")

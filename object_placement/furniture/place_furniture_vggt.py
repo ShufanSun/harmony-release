@@ -201,6 +201,32 @@ _SEATING_ORIENT_TYPES = ("chair", "armchair", "office_chair", "stool", "sofa", "
 # Free-standing pieces that are NOT handled by the centre-table outline rule.
 _CENTRE_ORIENT_EXCLUDE = ("chair", "armchair", "office_chair", "stool", "sofa",
                           "couch", "loveseat", "sectional", "bench", "bed")
+# Word lists above are only the fallback: an object the segmentation VLM gave a
+# `kind` (object_placement/object_attrs) is judged by that kind instead of its name.
+_NOT_SEAT_WORDS = ("workbench", "table", "desk", "chair_rail", "wheelchair")
+
+
+def _kind_in(obj, kinds, words=(), skip=()):
+    from object_placement.object_attrs import kind_in
+    return kind_in(obj, kinds, words, skip)
+
+
+def _attr_flag(obj, name, fallback=None):
+    from object_placement.object_attrs import flag
+    return flag(obj, name, fallback)
+
+
+def _is_seating(obj) -> bool:
+    """Any seat (chair, stool, bench, sofa...): VLM kind, else the seating words."""
+    return _kind_in(obj, ("chair", "sofa"), _SEATING_ORIENT_TYPES, _NOT_SEAT_WORDS)
+
+
+def _is_low_surface(p) -> bool:
+    """A low table-like top (coffee / side table): VLM kind + `low`, else the type list."""
+    k = (p.get("attrs") or {}).get("kind") if isinstance(p, dict) else None
+    if k:
+        return k in ("table", "storage", "counter") and _attr_flag(p, "low", False) is True
+    return str(p.get("type", "")).lower().replace("-", "_") in _LOW_SURFACE_TYPES
 # A ±90° turn must beat 0° on mask-outline IoU by this margin to be accepted.
 _ORIENT_IOU_MARGIN = 0.03
 # Along-wall / off-wall footprint aspect above which a quarter turn would
@@ -250,7 +276,7 @@ def _banquette_long_axis_pick(p: dict, others: list, rot_fn):
     best = None
     for o in others or []:
         t = str(o.get("type", "")).lower()
-        if o is p or not any(k in t for k in _SEAT_TYPES) or "rotation_3x3" not in o:
+        if o is p or not _kind_in(o, ("sofa",), _SEAT_TYPES) or "rotation_3x3" not in o:
             continue
         try:
             ox, oz = float(o["position_m"][0]), float(o["position_m"][2])
@@ -548,7 +574,9 @@ def _vggt_rect_yaw(placements, out_root) -> None:
         t = str(p.get("type", "")).lower()
         if p.get("wall_mounted") or p.get("is_carpet") or p.get("index") not in masks:
             continue
-        if not any(k in t for k in _RECT_TYPES) or any(k in t for k in _RECT_SKIP):
+        if (not _kind_in(p, ("table", "desk", "counter", "storage", "shelf", "bed",
+                             "bath_fixture", "appliance"), _RECT_TYPES, _RECT_SKIP)
+                or _attr_flag(p, "round", False) is True):
             continue
         desc = str(segs[p["index"]].get("description", "")).lower()
         if any(k in desc for k in ("round", "circular", "oval")):
@@ -572,6 +600,33 @@ def _vggt_rect_yaw(placements, out_root) -> None:
             # the rect's edge directions are ang + k*90 (in the x-z plane, angle from +x)
             # front yaw is measured from +z: yaw = 90 - edge_angle; take the k closest to cur
             cands = [((90.0 - ang + 90.0 * k + 180.0) % 360.0) - 180.0 for k in range(4)]
+            # The mesh's long side must lie along the long side VGGT sees (otherwise a
+            # long piece is kept across the room and cannot reach the wall it runs
+            # along in the photo).  Of the four, keep the two that put the
+            # long sides together, then the one nearest the current yaw (keeps the front).
+            # the MESH's own extents along its local X and Z (size_m holds the VLM's
+            # width x depth, which says nothing about which local axis is the long
+            # one: the mesh's long side can be local Z while size_m lists it as width)
+            _mw = _md = 0.0
+            try:
+                import trimesh as _tm
+                _g = _tm.load(str(p["glb_path"]), force="scene")
+                _gs = list(_g.geometry.values()) if isinstance(_g, _tm.Scene) else [_g]
+                _ex = np.abs(max(_gs, key=lambda x: len(x.faces)).extents)
+                _scl = np.array(p.get("scale", [1.0, 1.0, 1.0]), float).reshape(-1)
+                _scl = _scl if _scl.size == 3 else np.repeat(_scl[:1], 3)
+                _mw, _md = float(_ex[0] * _scl[0]), float(_ex[2] * _scl[2])
+            except Exception:
+                _mw = _md = 0.0
+            if _mw > 0 and _md > 0 and max(_mw, _md) / min(_mw, _md) >= 1.25:
+                _rect_long = ang if w >= h else ang + 90.0           # from +x in the x-z plane
+                def _mesh_long(yv):                                   # local X -> -yaw, local Z -> 90-yaw
+                    return -yv if _mw >= _md else 90.0 - yv
+                def _d180(a_, b_):
+                    return abs(((a_ - b_ + 90.0) % 180.0) - 90.0)
+                _ok = [c for c in cands if _d180(_mesh_long(c), _rect_long) < 45.0]
+                if _ok:
+                    cands = _ok
             best = min(cands, key=lambda c: abs(((c - cur + 180.0) % 360.0) - 180.0))
             d = ((best - cur + 180.0) % 360.0) - 180.0
             if abs(d) < 3.0:
@@ -583,7 +638,37 @@ def _vggt_rect_yaw(placements, out_root) -> None:
             print(f"  [rect_yaw] idx={p.get('index')} failed: {_e}")
 
 
-def _fine_yaw_refine(p, cam, out_root) -> None:
+def _room_axis_snap(placements) -> None:
+    """A piece the VLM judged square to the room (its edges parallel to the walls in
+    the photo, `_vlm_square_to_room`) has its yaw snapped to the nearest multiple of
+    90 deg of the room axes when it is within SCENEWEAVE_ROOM_AXIS_SNAP_DEG (default
+    30) of one: the silhouette and VGGT top-surface fits leave a residual tilt on
+    curved or partly seen pieces.  A piece the VLM judged angled, or did not judge,
+    keeps its fitted yaw.  SCENEWEAVE_ROOM_AXIS_SNAP_DEG=0 turns it off."""
+    lim = float(os.environ.get("SCENEWEAVE_ROOM_AXIS_SNAP_DEG", "30"))
+    if lim <= 0:
+        return
+    for p in placements:
+        t = str(p.get("type", "")).lower()
+        if p.get("wall_mounted") or p.get("is_carpet") or "rotation_3x3" not in p:
+            continue
+        _sq = p.get("_vlm_square_to_room")
+        if _sq is None:
+            _sq = _attr_flag(p, "square_to_room")
+        if _sq is not True:
+            continue
+        R0 = np.array(p["rotation_3x3"], float)
+        yaw = np.degrees(np.arctan2(R0[0, 2], R0[2, 2]))          # local +Z in world
+        off = ((yaw + 45.0) % 90.0) - 45.0                        # distance to nearest axis
+        if abs(off) < 0.5 or abs(off) > lim:
+            continue
+        p["rotation_3x3"] = (_rotation_y(np.radians(-off)) @ R0).tolist()
+        print(f"  [room_axis] idx={p.get('index')} {t}: yaw {yaw:+.1f}° → {yaw - off:+.1f}° "
+              f"(square to the room)")
+
+
+def _fine_yaw_refine(p, cam, out_root, span: int = 20, step: int = 5,
+                     coarse: bool = True, force: bool = False, hull: bool = False) -> None:
     """CHANGE 2: fine slight-yaw silhouette refine for ALL placed furniture.
 
     Generalisation of the BED-only cardinal yaw pick (_pick_bed_yaw_by_silhouette):
@@ -597,7 +682,7 @@ def _fine_yaw_refine(p, cam, out_root) -> None:
     and never accept a near-perpendicular turn for a wall-flush object unless it
     clearly wins.
     """
-    if not os.environ.get("SCENEWEAVE_FINE_YAW"):
+    if not force and not os.environ.get("SCENEWEAVE_FINE_YAW"):
         return
     if not p.get("glb_path"):
         return
@@ -648,6 +733,22 @@ def _fine_yaw_refine(p, cam, out_root) -> None:
             ys = (ys * (H / float(_mh))).astype(np.int64)
         tgt = np.zeros((GS, GS), bool)
         tgt[np.clip(ys * GS // H, 0, GS - 1), np.clip(xs * GS // W, 0, GS - 1)] = True
+
+        def _fill(g):
+            # solid outline (convex hull of the occupied cells): compares the SHAPE a
+            # turned car makes, not how many scattered vertex dots land on the mask
+            if not hull:
+                return g
+            from scipy.spatial import ConvexHull as _CH
+            from PIL import ImageDraw as _D
+            q = np.argwhere(g)
+            if len(q) < 4:
+                return g
+            h_ = _CH(q[:, ::-1].astype(float))
+            im = _PILImage.new("L", (GS, GS), 0)
+            _D.Draw(im).polygon([tuple(map(float, q[k][::-1])) for k in h_.vertices], fill=1)
+            return np.array(im) > 0
+        tgt = _fill(tgt)
         mesh = trimesh.load(p["glb_path"], force="mesh")
         if isinstance(mesh, trimesh.Scene):
             mesh = trimesh.util.concatenate(mesh.dump())
@@ -669,6 +770,7 @@ def _fine_yaw_refine(p, cam, out_root) -> None:
                 gx, gy = int(px * GS // W), int(py * GS // H)
                 if 0 <= gx < GS and 0 <= gy < GS:
                     grid[max(0, gy - 1):gy + 2, max(0, gx - 1):gx + 2] = True  # splat 3x3
+            grid = _fill(grid)
             inter = int((grid & tgt).sum()); uni = int((grid | tgt).sum())
             return inter / uni if uni else 0.0
 
@@ -678,12 +780,12 @@ def _fine_yaw_refine(p, cam, out_root) -> None:
         # the winning cardinal.
         cur_iou = _iou_at(0.0)
         best_yaw, best_iou = 0.0, cur_iou
-        for c_deg in (90.0, 180.0, 270.0):          # coarse cardinals
+        for c_deg in ((90.0, 180.0, 270.0) if coarse else ()):   # coarse cardinals
             iou = _iou_at(np.radians(c_deg))
             if iou > best_iou:
                 best_iou, best_yaw = iou, np.radians(c_deg)
         base = best_yaw
-        for deg in range(-20, 21, 5):               # fine refine around winner
+        for deg in range(-span, span + 1, step):    # fine refine around winner
             if deg == 0:
                 continue
             yaw = base + np.radians(deg)
@@ -710,6 +812,165 @@ def _fine_yaw_refine(p, cam, out_root) -> None:
                   f"cur={cur_iou:.2f})")
     except Exception as _fe:
         print(f"  [fine_yaw] idx={p.get('index')} failed: {_fe}")
+
+
+def _silhouette_iou_at(p, cam, out_root, positions) -> list | None:
+    """Silhouette IoU of placement `p` at each (x, z) in `positions`.
+
+    Same projection as _fine_yaw_refine (mask rescaled to the render grid, mesh
+    vertices splatted, both filled to their convex hull) at p's current rotation
+    and scale; only the floor position changes.  None when the mask or mesh
+    cannot be loaded, so callers keep their old behaviour.
+    """
+    try:
+        import trimesh
+        from PIL import Image as _PILImage, ImageDraw as _D
+        from scipy.spatial import ConvexHull as _CH
+        from object_placement.wall_mounted.wall_mounted_object_placement import _camera_axes
+        mfile = p.get("mask_file")
+        if not mfile:
+            _sr = json.loads((Path(out_root) / "furniture" / "segment_results.json").read_text())
+            mfile = next((s["mask_file"] for s in _sr.get("segments", [])
+                          if s.get("index") == p.get("index") and s.get("mask_file")), None)
+        mpath = Path(out_root) / "furniture" / "segmented" / str(mfile)
+        if not mfile or not mpath.exists() or not p.get("glb_path"):
+            return None
+        W = int(cam.get("width_px", 1296)); H = int(cam.get("height_px", 968))
+        cam_pos = np.array(cam["position_m"], float)
+        right_v, up_c_v, fwd_v = _camera_axes(cam_pos, np.array(cam["look_at_m"], float),
+                                              np.array(cam.get("up", [0.0, 1.0, 0.0]), float))
+        fx = W / (2.0 * np.tan(np.radians(float(cam["hfov_deg"]) / 2.0)))
+        cx, cy = W / 2.0, H / 2.0
+        GS = 192
+        m = np.array(_PILImage.open(mpath))
+        fg = (m.sum(2) > 0) if m.ndim == 3 else (m > 0)
+        ys, xs = np.where(fg)
+        if len(xs) < 50:
+            return None
+        _mh, _mw = fg.shape[:2]
+        xs = (xs * (W / float(_mw))).astype(np.int64)
+        ys = (ys * (H / float(_mh))).astype(np.int64)
+
+        def _hull(cells):
+            if len(cells) < 4:
+                return None
+            h_ = _CH(cells.astype(float))
+            im = _PILImage.new("L", (GS, GS), 0)
+            _D.Draw(im).polygon([tuple(map(float, cells[k])) for k in h_.vertices], fill=1)
+            return np.array(im) > 0
+
+        tgt = _hull(np.stack([np.clip(xs * GS // W, 0, GS - 1),
+                              np.clip(ys * GS // H, 0, GS - 1)], 1))
+        mesh = trimesh.load(p["glb_path"], force="mesh")
+        if isinstance(mesh, trimesh.Scene):
+            mesh = trimesh.util.concatenate(mesh.dump())
+        verts = np.asarray(mesh.vertices, float)
+        if len(verts) > 4000:
+            verts = verts[np.random.default_rng(0).choice(len(verts), 4000, replace=False)]
+        vs = (verts * np.array(p["scale"], float)) @ np.array(p["rotation_3x3"], float).T
+        y0 = float(p["position_m"][1])
+        out = []
+        for (px_, pz_) in positions:
+            cells = []
+            for v in vs + np.array([px_, y0, pz_]):
+                px, py, zc = _project_vertex(v, cam_pos, right_v, up_c_v, fwd_v, fx, cx, cy)
+                if zc > 0.05:
+                    cells.append((int(np.clip(px * GS // W, 0, GS - 1)),
+                                  int(np.clip(py * GS // H, 0, GS - 1))))
+            grid = _hull(np.array(cells)) if cells else None
+            if grid is None or tgt is None:
+                out.append(0.0)
+                continue
+            uni = int((grid | tgt).sum())
+            out.append(int((grid & tgt).sum()) / uni if uni else 0.0)
+        return out
+    except Exception as _se:
+        print(f"  [silh_iou] idx={p.get('index')} failed: {_se}")
+        return None
+
+
+def _outdoor_yaw_fit(p, cam, out_root, span: float = 90.0, step: float = 2.5) -> None:
+    """Free yaw for an outdoor object (a parked car at any angle): keep the front the
+    VLM picked, try yaws within +-span of it, and score each by the SHAPE of the
+    projected mesh outline against the mask outline -- the projected hull is moved
+    onto the mask's centroid and scaled to its area first, so a car whose position or
+    size is still a little off is judged by which way it points, not by where it
+    sits (raw overlap was 0.2-0.3 for most cars and gated every turn out)."""
+    try:
+        import trimesh
+        from PIL import Image as _I, ImageDraw as _D
+        from scipy.spatial import ConvexHull as _CH
+        from object_placement.wall_mounted.wall_mounted_object_placement import _camera_axes
+        mfile = p.get("mask_file")
+        if not mfile:
+            for _s in json.loads((Path(out_root) / "furniture" / "segment_results.json").read_text()).get("segments", []):
+                if _s.get("index") == p.get("index") and _s.get("mask_file"):
+                    mfile = _s["mask_file"]; break
+        mp = Path(out_root) / "furniture" / "segmented" / str(mfile)
+        if not mfile or not mp.exists() or not p.get("glb_path"):
+            return
+        W = int(cam.get("width_px", 1024)); H = int(cam.get("height_px", 1024))
+        M = np.array(_I.open(mp).convert("L").resize((W, H))) > 127
+        ys, xs = np.nonzero(M)
+        if len(xs) < 200:
+            return
+        mpts = np.c_[xs, ys].astype(float)[:: max(1, len(xs) // 20000)]
+        GS = 256
+        sc_ = GS / float(max(W, H))
+
+        def _poly(P2):
+            h_ = _CH(P2)
+            im = _I.new("L", (GS, GS), 0)
+            _D.Draw(im).polygon([(float(P2[k][0] * sc_), float(P2[k][1] * sc_)) for k in h_.vertices], fill=1)
+            return np.array(im) > 0, P2[h_.vertices]
+        tgt, mh = _poly(mpts)
+        m_c = mh.mean(0); m_a = float(tgt.sum())
+        cam_pos = np.array(cam["position_m"], float)
+        right_v, up_c_v, fwd_v = _camera_axes(cam_pos, np.array(cam["look_at_m"], float),
+                                              np.array(cam.get("up", [0.0, 1.0, 0.0]), float))
+        fx = W / (2.0 * np.tan(np.radians(float(cam["hfov_deg"]) / 2.0)))
+        mesh = trimesh.load(p["glb_path"], force="mesh")
+        v = np.asarray(mesh.vertices, float)
+        if len(v) > 3000:
+            v = v[np.random.default_rng(0).choice(len(v), 3000, replace=False)]
+        v = (v - v.mean(0)) * np.array(p["scale"], float)
+        R0 = np.array(p["rotation_3x3"], float); pos = np.array(p["position_m"], float)
+
+        def _score(dy):
+            Rw = _rotation_y(np.radians(dy)) @ R0
+            w = v @ Rw.T; w[:, 1] -= w[:, 1].min(); w += pos
+            uv = []
+            for q in w:
+                px, py, zc = _project_vertex(q, cam_pos, right_v, up_c_v, fwd_v, fx, W / 2.0, H / 2.0)
+                if zc > 0.05:
+                    uv.append((px, py))
+            uv = np.asarray(uv, float)
+            if len(uv) < 10:
+                return 0.0
+            g, uh = _poly(uv)
+            a = float(g.sum())
+            if a < 4:
+                return 0.0
+            uv2 = (uv - uh.mean(0)) * np.sqrt(m_a / a) + m_c      # centroid + area matched
+            g2, _ = _poly(uv2)
+            return float((g2 & tgt).sum()) / max(float((g2 | tgt).sum()), 1.0)
+        cur = _score(0.0)
+        best, best_s = 0.0, cur
+        for d in np.arange(-span, span + 1e-6, step):
+            if abs(d) < 1e-6:
+                continue
+            s_ = _score(float(d))
+            if s_ > best_s:
+                best, best_s = float(d), s_
+        p["_yaw_fit_iou"] = round(float(max(best_s, cur)), 3)
+        if abs(best) > 1e-6 and best_s > cur + 0.02:
+            p["rotation_3x3"] = (_rotation_y(np.radians(best)) @ R0).tolist()
+            print(f"  [outdoor_yaw] idx={p.get('index')} {p.get('type')}: {best:+.1f}° "
+                  f"(shape IoU {cur:.2f} -> {best_s:.2f})")
+        else:
+            print(f"  [outdoor_yaw] idx={p.get('index')} {p.get('type')}: kept (shape IoU {cur:.2f})")
+    except Exception as _e:
+        print(f"  [outdoor_yaw] idx={p.get('index')} failed: {_e}")
 
 
 def _silhouette_lateral_pin(p, cam, out_root) -> None:
@@ -828,6 +1089,34 @@ _MAX_FOOTPRINT_M = {
 }
 
 
+
+def _own_crop(out_root, entry):
+    """The photo crop that belongs to THIS segment.  After a re-segmentation the
+    folder holds both numberings (segment_03_rug_* and segment_03_vanity_cabinet_*),
+    so a lookup by index alone can hand one piece another piece's crop."""
+    d = Path(out_root) / "furniture" / "segmented"
+    mf = str(entry.get("mask_file") or "")
+    if mf.endswith("_mask.png") and (d / mf.replace("_mask.png", "_crop.png")).exists():
+        return d / mf.replace("_mask.png", "_crop.png")
+    i = int(entry.get("index", -1)); t = str(entry.get("type", ""))
+    if (d / f"segment_{i:02d}_{t}_crop.png").exists():
+        return d / f"segment_{i:02d}_{t}_crop.png"
+    c = sorted(d.glob(f"segment_{i:02d}_*_crop.png"))
+    return c[0] if len(c) == 1 else None
+
+def _vlm_wins(p) -> list | None:
+    """The VLM's converged size [w, h, d] (m) for a piece, or None.  A converged VLM
+    measurement overrides every fixed per-type rule (caps, floors, ratios): those
+    are guesses for when nothing better is known.  SCENEWEAVE_VLM_OVERRIDES_RULES=0
+    restores the fixed rules."""
+    if os.environ.get("SCENEWEAVE_VLM_OVERRIDES_RULES", "1") == "0":
+        return None
+    v = p.get("_vlm_size_m")
+    if p.get("_vlm_size_converged") and v and len(v) == 3:
+        return [float(x) for x in v]
+    return None
+
+
 def _clamp_furniture_scale(placements: list[dict]) -> None:
     """Cap each placed object's scale so its real-world footprint stays plausible.
 
@@ -857,6 +1146,12 @@ def _clamp_furniture_scale(placements: list[dict]) -> None:
         _TIGHT_FOOTPRINT = {"coffee_table", "side_table", "end_table",
                             "round_table", "console_table", "nightstand"}
         max_h = max_h * (0.85 if t in _TIGHT_FOOTPRINT else 1.5)
+        # The VLM looked at this piece and converged on its real size: a per-type cap
+        # must not overrule that (a mislabelled piece would be capped to the wrong
+        # type's footprint).
+        _v = _vlm_wins(p)
+        if _v:
+            max_h = max(max_h, 1.1 * max(_v[0], _v[2]))
         gp = Path(p["glb_path"])
         if not gp.exists():
             continue
@@ -905,6 +1200,80 @@ _LOW_SURFACE_TYPES = {"coffee_table", "side_table", "end_table", "round_table",
                       "console_table", "nightstand", "cocktail_table"}
 
 
+def _vlm_height_floor(placements: list[dict], out_root=None) -> None:
+    """No floor-standing piece ends up far shorter than the VLM's converged real
+    size: the silhouette fit can crush an occluded or foreshortened piece.  A piece
+    below SCENEWEAVE_VLM_HEIGHT_FLOOR (default 0.75) x its VLM height is scaled up
+    uniformly toward 0.85 x, but never wider/deeper than 1.15 x its VLM footprint;
+    any height still missing is made up in Y only (<= x1.4).  Also writes
+    furniture/scale_check.json: the median placed/VLM height ratio, a sign that the
+    room scale itself is off when it is far from 1."""
+    import trimesh
+    lim = float(os.environ.get("SCENEWEAVE_VLM_HEIGHT_FLOOR", "0.75"))
+    ratios = []
+    for p in placements:
+        v = p.get("_vlm_size_m")
+        if (not v or len(v) != 3 or p.get("is_carpet") or p.get("wall_mounted")
+                or p.get("on_top_of") is not None or "glb_path" not in p):
+            continue
+        vw, vh, vd = [float(x) for x in v]
+        gp = Path(p["glb_path"])
+        if vh <= 0.1 or not gp.exists():
+            continue
+        try:
+            g = trimesh.load(str(gp), force="scene")
+            geoms = list(g.geometry.values()) if isinstance(g, trimesh.Scene) else [g]
+            ext = np.abs(max(geoms, key=lambda x: len(x.faces)).extents)
+        except Exception:
+            continue
+        sc = np.array(p.get("scale", [1.0, 1.0, 1.0]), dtype=np.float64)
+        if sc.ndim == 0:
+            sc = np.array([float(sc)] * 3)
+        cur = ext * sc
+        cur_h = float(cur[1])
+        if cur_h < 1e-3:
+            continue
+        ratios.append((str(p.get("type")), round(cur_h / vh, 3)))
+        # Too TALL against a converged VLM height (desk counter: 1.30 m placed, VLM
+        # 0.90 m -- the generated mesh's proportions were off): Y-only down to
+        # 1.1 x the VLM height, at most x0.6 in one go.
+        # SCENEWEAVE_VLM_HEIGHT_CEIL (default 1.25; 0 = off).
+        _ceil = float(os.environ.get("SCENEWEAVE_VLM_HEIGHT_CEIL", "1.25"))
+        if _ceil > 0 and _vlm_wins(p) and cur_h > _ceil * vh:
+            k_y = max(1.1 * vh / cur_h, 0.6)
+            sc = sc.copy(); sc[1] *= k_y
+            p["scale"] = sc.tolist()
+            if isinstance(p.get("size_m"), dict) and "height_m" in p["size_m"]:
+                p["size_m"]["height_m"] = float(p["size_m"]["height_m"]) * k_y
+            print(f"  [vlm_height] idx={p.get('index')} {p.get('type')}: H {cur_h:.2f} -> "
+                  f"{cur_h * k_y:.2f} m (VLM {vh:.2f} m; too tall, x{k_y:.2f} Y)")
+            continue
+        if lim <= 0 or cur_h >= lim * vh:
+            continue
+        k_h = 0.85 * vh / cur_h
+        foot_cur = max(float(cur[0]), float(cur[2])); foot_vlm = max(vw, vd)
+        k_u = min(k_h, 1.15 * foot_vlm / max(foot_cur, 1e-3), 1.8)
+        k_u = max(k_u, 1.0)
+        k_y = min(max(lim * vh / (cur_h * k_u), 1.0), 1.4)
+        new = sc * k_u; new[1] *= k_y
+        p["scale"] = new.tolist()
+        if isinstance(p.get("size_m"), dict):
+            for _k, _f in (("width_m", k_u), ("depth_m", k_u), ("height_m", k_u * k_y)):
+                if _k in p["size_m"]:
+                    p["size_m"][_k] = float(p["size_m"][_k]) * _f
+        print(f"  [vlm_height] idx={p.get('index')} {p.get('type')}: H {cur_h:.2f} -> "
+              f"{cur_h * k_u * k_y:.2f} m (VLM {vh:.2f} m; x{k_u:.2f} uniform, x{k_y:.2f} Y)")
+    if ratios and out_root is not None:
+        med = float(np.median([r for _, r in ratios]))
+        try:
+            (Path(out_root) / "furniture" / "scale_check.json").write_text(json.dumps(
+                {"median_placed_over_vlm_height": round(med, 3), "items": ratios}, indent=2))
+        except Exception:
+            pass
+        flag = "" if 0.8 <= med <= 1.25 else "  <- room scale looks off"
+        print(f"[scale_check] placed/VLM height median {med:.2f} over {len(ratios)} piece(s){flag}")
+
+
 def _enforce_min_surface_height(placements: list[dict]) -> None:
     """Scale under-tall surface furniture UP in Y so its height reaches a
     plausible per-type floor (keeps footprint; stretch capped at ×1.8)."""
@@ -914,6 +1283,9 @@ def _enforce_min_surface_height(placements: list[dict]) -> None:
         floor = _MIN_SURFACE_HEIGHT_M.get(t)
         if floor is None or "glb_path" not in p or p.get("is_carpet"):
             continue
+        _v = _vlm_wins(p)
+        if _v:
+            floor = min(floor, 0.85 * _v[1])     # the VLM's height, not the type floor
         gp = Path(p["glb_path"])
         if not gp.exists():
             continue
@@ -1088,10 +1460,19 @@ def _clamp_positions_to_room(placements: list[dict], camera: dict) -> None:
         sc = np.array(p.get("scale", [1.0, 1.0, 1.0]), dtype=np.float64)
         if sc.ndim == 0:
             sc = np.array([float(sc)] * 3)
-        hh = 0.5 * float(max(ext[0] * sc[0], ext[2] * sc[2]))  # horizontal half-extent
+        # Per-axis world footprint: the 8 bounding-box corners, scaled and rotated,
+        # give how far the piece reaches toward each wall from its position.  (A
+        # single max(X, Z) half-extent on both axes held a long, narrow piece off
+        # the wall by its long half; it now stops just inside the wall it touches.)
+        lo_b, hi_b = g.bounds[0] * sc, g.bounds[1] * sc
+        corners = np.array([[cx_, cy_, cz_] for cx_ in (lo_b[0], hi_b[0])
+                            for cy_ in (lo_b[1], hi_b[1]) for cz_ in (lo_b[2], hi_b[2])])
+        R = np.asarray(p.get("rotation_3x3", np.eye(3)), dtype=np.float64)
+        wc = corners @ R.T                          # world offsets from position_m
+        gap = 0.01
         x, y, z = (float(v) for v in p["position_m"])
-        lo_x, hi_x = hh, room_w - hh
-        lo_z, hi_z = hh, room_d - hh
+        lo_x, hi_x = gap - wc[:, 0].min(), room_w - gap - wc[:, 0].max()
+        lo_z, hi_z = gap - wc[:, 2].min(), room_d - gap - wc[:, 2].max()
         nx = (room_w / 2.0) if lo_x > hi_x else min(max(x, lo_x), hi_x)
         nz = (room_d / 2.0) if lo_z > hi_z else min(max(z, lo_z), hi_z)
         if abs(nx - x) > 0.01 or abs(nz - z) > 0.01:
@@ -1242,14 +1623,15 @@ def _rotation_for_affinity(
     elif wall_affinity == "right":
         target = np.array([-1, 0, 0], dtype=np.float64)
     else:
-        # centre: face toward camera
+        # centre: front on the camera's side, square to the room — the room axis
+        # (+Z, +X, -X, -Z) nearest the direction to the camera, not the exact
+        # direction.  Aiming straight at the lens turns an off-centre piece
+        # diagonal for every fit after it; the VLM orientation pick and the
+        # silhouette yaw fits still turn a piece that really stands at an angle.
         dx = cam_pos[0] - obj_pos[0]
         dz = cam_pos[2] - obj_pos[2]
-        norm = np.sqrt(dx*dx + dz*dz)
-        if norm < 1e-6:
-            target = np.array([0, 0, 1], dtype=np.float64)
-        else:
-            target = np.array([dx/norm, 0, dz/norm], dtype=np.float64)
+        axes = np.array([[0, 0, 1], [1, 0, 0], [-1, 0, 0], [0, 0, -1]], dtype=np.float64)
+        target = axes[int(np.argmax(axes[:, 0] * dx + axes[:, 2] * dz))]
 
     # Compute Y-rotation angle from local_front to target.
     # Both are XZ-plane vectors.  Use atan2 for each, take difference.
@@ -2402,14 +2784,18 @@ def compute_floor_placement(
     _SEATING_DETILT_OVERRIDE = {"sofa", "couch", "loveseat", "chair",
                                 "armchair", "stool", "office_chair"}
     if (_dfa == "-Z"
-            and obj_type.lower().replace("-", "_") in _SEATING_DETILT_OVERRIDE):
+            and _is_seating(entry)):
         print(f"  [front] Hunyuan override: detilt said -Z, flipping to +Z for {obj_type}")
         _dfa = "+Z"
     # Per-segment yaw override: a `yaw_offset_deg` field in segment_results
     # for the matching segment is applied later as an extra rotation.  See
     # the apply block downstream.
     _use_detilt_front = use_vlm and _dfa and _dfa in _detilt_axis_map
-    if _use_detilt_front:
+    if entry.get("_canon_has_front"):
+        # canonical mesh: its front was matched to the photo once and turned to +Z
+        local_front = np.array([0, 0, 1], dtype=np.float64)
+        print(f"  [front] canonical mesh: front is +Z for {obj_type}")
+    elif _use_detilt_front:
         _front_obb = _detilt_axis_map[_dfa]
         if entry.get("is_canonical_glb"):
             # Canonical GLB: front is always at -Z after yaw baking
@@ -2446,7 +2832,7 @@ def compute_floor_placement(
         # and vlm_orient will correct if wrong.
         _SEATING_FRONT_TYPES = {"sofa", "couch", "loveseat", "chair",
                                 "armchair", "stool", "office_chair"}
-        if obj_type.lower().replace("-", "_") in _SEATING_FRONT_TYPES and use_vlm:
+        if _is_seating(entry) and use_vlm:
             # Seating has NO consistent Hunyuan front axis — the old hardcoded
             # [0,0,+1] is right for some sofas but wrong for many chair meshes,
             # leaving the seat facing away from the room. Detect the front from
@@ -2541,7 +2927,7 @@ def compute_floor_placement(
                      # seating has a SEMANTIC front (VLM sees the seat); a
                      # near-square chair's frame-clipped bbox must not
                      # override it (living_room_01 chair idx=1 turned 90°)
-                     and obj_type.lower().replace("-", "_") not in _SEATING_ORIENT_TYPES))
+                     and not _is_seating(entry)))
             and wall_affinity in ("back", "left", "right", "centre")
             and est_d > 1e-6 and gw > 1e-6 and gd > 1e-6):
         _mesh_ar   = gw / gd
@@ -2752,6 +3138,12 @@ def compute_floor_placement(
         vlm_w, vlm_h, vlm_d = cur_w, cur_h, cur_d
         print(f"  [vlm_refine] rot={vlm['rotation_deg']}°  "
               f"target={vlm_w:.2f}×{vlm_h:.2f}×{vlm_d:.2f}m  {vlm['notes']}")
+        _sq = vlm.get("square_to_room")
+        if isinstance(_sq, str):
+            _sq = {"true": True, "false": False}.get(_sq.strip().lower())
+        if isinstance(_sq, bool):
+            entry["_vlm_square_to_room"] = _sq
+            print(f"  [vlm_refine] square_to_room={_sq}")
 
         # Phase-1 rotation: VLM's suggested Y rotation only applies to
         # centre-affinity objects.  Wall-affinity items keep the
@@ -3026,6 +3418,9 @@ def compute_floor_placement(
         "wardrobe": 0.55, "shelf": 0.30, "nightstand": 0.35,
     }
     _depth_floor = _MIN_DEPTH_BY_TYPE.get(obj_type)
+    _vd = _vlm_wins(entry)
+    if _depth_floor is not None and _vd:
+        _depth_floor = min(_depth_floor, 0.85 * min(_vd[0], _vd[2]))   # VLM depth wins
     if _depth_floor is not None and eff_d < _depth_floor and wall_affinity in ("back", "front", "left", "right"):
         if wall_affinity in ("back", "front"):
             _depth_local = 2 if abs(R[2][2]) > abs(R[2][0]) else 0   # world Z
@@ -3214,6 +3609,7 @@ def compute_carpet_placement(
     # available.  This gives a much better silhouette match.
     mx1, my1, mx2, my2 = bx1, by1, bx2, by2   # default to bbox
     mask_fill: float | None = None             # mask area / bbox area
+    _silh_fg = None                            # native-resolution rug mask
     if output_dir is not None:
         from PIL import Image as _PILImage
         mask_file = entry.get("mask_file", "")
@@ -3227,6 +3623,7 @@ def compute_carpet_placement(
                     else:
                         _fg = _marr > 0
                     _ys, _xs = np.where(_fg)
+                    _silh_fg = _fg
                     if len(_xs) > 0:
                         mx1, my1 = float(_xs.min()), float(_ys.min())
                         mx2, my2 = float(_xs.max()), float(_ys.max())
@@ -3319,6 +3716,51 @@ def compute_carpet_placement(
                     ceiling_h = float(json.load(_fp).get("room", {}).get("ceiling_height_m", 2.7))
             except Exception:
                 pass
+
+    # ── Silhouette footprint (default) ───────────────────────────────────────
+    # The rug is a flat 2D patch: its footprint is the floor area its segmented
+    # silhouette projects onto, as a rectangle aligned to the room's axes (never
+    # rotated).  Every mask pixel is back-projected to the floor (y = 0) and the
+    # rectangle spans their world X/Z extent (0.5-99.5 percentiles against
+    # stray pixels), clipped to the room.  No VLM size/rotation guess, no
+    # border-clipped extension, no later re-fitting.  The old estimate (VLM
+    # rotation, trapezoid, mirrored extension) is SCENEWEAVE_CARPET_SILH_RECT=0;
+    # it once covered the whole living-room floor with a 3.9 x 3.5 m rug.
+    if _silh_fg is not None and os.environ.get("SCENEWEAVE_CARPET_SILH_RECT", "1") != "0":
+        _ys, _xs = np.where(_silh_fg)
+        if len(_xs) > 20000:
+            _sel = np.linspace(0, len(_xs) - 1, 20000).astype(int)
+            _ys, _xs = _ys[_sel], _xs[_sel]
+        _mh, _mw = _silh_fg.shape[:2]
+        _sx, _sy = W / float(_mw), H / float(_mh)
+        _pts = []
+        for _px, _py in zip(_xs, _ys):
+            _r = _backproject_pixel((_px + 0.5) * _sx, (_py + 0.5) * _sy,
+                                    cam_pos, right_v, up_c_v, fwd_v, fx, fx, cx, cy)
+            _fp = _ray_floor_intersect(cam_pos, _r)
+            if _fp is not None and np.linalg.norm(_fp - cam_pos) < 60.0:
+                _pts.append((_fp[0], _fp[2]))
+        if len(_pts) >= 50:
+            _pts = np.asarray(_pts, dtype=np.float64)
+            x0, x1 = np.percentile(_pts[:, 0], [0.5, 99.5])
+            z0, z1 = np.percentile(_pts[:, 1], [0.5, 99.5])
+            x0, x1 = float(max(0.0, x0)), float(min(room_w, x1))
+            z0, z1 = float(max(0.0, z0)), float(min(room_d, z1))
+            if x1 - x0 > 0.1 and z1 - z0 > 0.1:
+                print(f"  [carpet] silhouette footprint (room-aligned): x[{x0:.2f},{x1:.2f}] "
+                      f"z[{z0:.2f},{z1:.2f}] = {x1 - x0:.2f} x {z1 - z0:.2f} m "
+                      f"from {len(_pts)} mask pixels")
+                return {
+                    "index":         entry["index"],
+                    "type":          "carpet",
+                    "is_carpet":     True,
+                    "world_corners": [[x0, 0.0, z0], [x1, 0.0, z0], [x1, 0.0, z1], [x0, 0.0, z1]],
+                    "carpet_img":    str(carpet_img_path),
+                    "position_m":    [(x0 + x1) / 2.0, 0.0, (z0 + z1) / 2.0],
+                    "_mask_bbox":    (mx1, my1, mx2, my2),
+                    "_silh_rect":    True,
+                }
+        print("  [carpet] silhouette footprint failed — falling back to the estimate")
 
     # ── VLM: estimate position, rotation, and size ───────────────────────────
     scene_img = None
@@ -4087,12 +4529,13 @@ def vlm_iterative_placement_refine(
         p["_vlm_orient_done"] = True
         return p
 
-    # Find reference image
-    ref_candidates = [
+    # Find reference image: the real photo first (the prompts call Image 1 the
+    # reference photo; the wall-object render made the VLM judge an empty room)
+    ref_candidates = (([Path(os.environ["SCENEWEAVE_REF_IMAGE"])] if os.environ.get("SCENEWEAVE_REF_IMAGE") else []) + [
         output_dir / "wall_mounted" / "placements" / "render_objects_placed.png",
         output_dir / "render_final.png",
         output_dir / "render.png",
-    ]
+    ])
     ref_path = next((rp for rp in ref_candidates if rp.exists()), None)
     if ref_path is None:
         print("  [vlm_orient] no reference image — skipping")
@@ -4371,8 +4814,17 @@ Respond with ONLY a JSON object, no markdown:
     _sm_o = p.get("size_m") or {}
     _w_o = float(_sm_o.get("width_m", 0) or 0); _d_o = float(_sm_o.get("depth_m", 0) or 0)
     _t_o = str(p.get("type", "")).lower().replace("-", "_")
-    if (p.get("wall_affinity", "centre") == "centre"
-            and _t_o not in _CENTRE_ORIENT_EXCLUDE
+    try:
+        _out_o = __import__("scene_mode").is_outdoor()
+    except Exception:
+        _out_o = False
+    if _out_o:
+        # outdoors (parked cars at ~45 deg) neither 0 nor 90 matches the outline, so
+        # the 0-vs-90 test only overrode the VLM's camera-relative answer; the VLM's
+        # pick stands and _outdoor_yaw_fit sets the exact angle afterwards
+        print(f"  [orient_sil] outdoor {_t_o}: VLM pick {best_deg}° kept (fine fit follows)")
+    if (not _out_o and p.get("wall_affinity", "centre") == "centre"
+            and not (_is_seating(entry or p) or _kind_in(entry or p, ("bed",), _CENTRE_ORIENT_EXCLUDE))
             and _w_o > 0 and _d_o > 0
             and max(_w_o / _d_o, _d_o / _w_o) >= 1.25
             and "rotation_3x3" in p):
@@ -4385,6 +4837,12 @@ Respond with ONLY a JSON object, no markdown:
         _iou90 = _silhouette_hull_iou(p, entry, output_dir, _rot_deg(90))
         if _iou0 is not None and _iou90 is not None:
             _pick = 90 if _iou90 > _iou0 + _ORIENT_IOU_MARGIN else 0
+            if (abs(_iou90 - _iou0) <= _ORIENT_IOU_MARGIN
+                    and os.environ.get("SCENEWEAVE_VLM_OVERRIDES_RULES", "1") != "0"):
+                # the outline cannot tell 0 from 90 here: the VLM decides (a tie used
+                # to fall back to 0, which turned every side-on parked car head-on
+                # against the VLM's 'side-on, front pointing left')
+                _pick = 90 if int(best_deg) % 180 == 90 else 0
             if abs(_iou90 - _iou0) <= _ORIENT_IOU_MARGIN:
                 _bq = _banquette_long_axis_pick(p, existing_placements, _rot_deg)
                 if _bq is not None:
@@ -4409,7 +4867,7 @@ Respond with ONLY a JSON object, no markdown:
     # the camera, vlm_orient read the oblique view as a side view and turned
     # it 90° — the mask fit went from dw=20px to dw=198px.
     if (int(best_deg) % 180 == 90 and "rotation_3x3" in p
-            and _t_o in _SEATING_ORIENT_TYPES):
+            and _is_seating(entry or p)):
         try:
             _s0 = _silhouette_hull_iou(p, entry, output_dir, _yaw_then(R_base, 0))
             _sb = _silhouette_hull_iou(p, entry, output_dir, _yaw_then(R_base, best_deg))
@@ -4507,12 +4965,13 @@ def _vlm_post_placement_verify(
         print("[post_verify] failed to render scene preview")
         return placements
 
-    # Find reference image
-    ref_candidates = [
+    # Find reference image: the real photo first (the prompts call Image 1 the
+    # reference photo; the wall-object render made the VLM judge an empty room)
+    ref_candidates = (([Path(os.environ["SCENEWEAVE_REF_IMAGE"])] if os.environ.get("SCENEWEAVE_REF_IMAGE") else []) + [
         output_dir / "wall_mounted" / "placements" / "render_objects_placed.png",
         output_dir / "render_final.png",
         output_dir / "render.png",
-    ]
+    ])
     ref_path = next((rp for rp in ref_candidates if rp.exists()), None)
     if ref_path is None:
         print("[post_verify] no reference image — skipping")
@@ -4739,7 +5198,7 @@ correction_deg should be:
                     vlm_size_locked=bool(p.get("_vlm_size_converged")
                                          or (entry or {}).get("_vlm_size_converged")),
                     mask_fill=_mask_fill_ratio(output_dir, entry or {}),
-                    is_low_surface=p.get("type", "").lower().replace("-", "_") in _LOW_SURFACE_TYPES,
+                    is_low_surface=_is_low_surface(p),
                     local_front=np.array(p.get("_local_front", [0, 0, -1]), dtype=np.float64),
                 )
                 p["position_m"] = _pos_arr.tolist()
@@ -4780,12 +5239,13 @@ def _vlm_scene_review(
         print("[scene_review] failed to render scene preview")
         return placements
 
-    # Find reference image
-    ref_candidates = [
+    # Find reference image: the real photo first (the prompts call Image 1 the
+    # reference photo; the wall-object render made the VLM judge an empty room)
+    ref_candidates = (([Path(os.environ["SCENEWEAVE_REF_IMAGE"])] if os.environ.get("SCENEWEAVE_REF_IMAGE") else []) + [
         output_dir / "wall_mounted" / "placements" / "render_objects_placed.png",
         output_dir / "render_final.png",
         output_dir / "render.png",
-    ]
+    ])
     ref_path = next((rp for rp in ref_candidates if rp.exists()), None)
     if ref_path is None:
         print("[scene_review] no reference image — skipping")
@@ -6852,7 +7312,34 @@ def _vlm_refine_placement(
         "bed":       "Beds have their headboard against a wall.",
         "plant":     "Plants have no strong orientation.",
     }
-    hint = orient_hints.get(obj_type, "Use common interior design conventions.")
+    _ot = str(obj_type).lower().replace("-", "_").replace(" ", "_")
+    hint = orient_hints.get(_ot) or next(
+        (orient_hints[k] for k in sorted(orient_hints, key=len, reverse=True) if k in _ot),
+        "Use common interior design conventions.")
+    try:
+        _outdoor = __import__("scene_mode").is_outdoor()
+    except Exception:
+        _outdoor = False
+    if _outdoor:
+        # Outdoors there is no wall to back onto, so the wall-affinity default
+        # ("toward the camera / room centre") is meaningless and kept every parked
+        # car head-on.  Orientation is asked relative to the CAMERA instead, for any
+        # object (car, bench, booth, kiosk, sign...).  SCENEWEAVE_OUTDOOR_CAM_ORIENT=0 off.
+        if os.environ.get("SCENEWEAVE_OUTDOOR_CAM_ORIENT", "1") != "0":
+            facing = "UNKNOWN — outdoor scene, no wall reference; the default is only a placeholder"
+            room_desc = ("\nOutdoor scene: there are no room walls. Any 'wall' or room size "
+                         "numbers are only a bounding box of the scene, not real walls.")
+            hint = ("This is an OUTDOOR scene, so judge orientation relative to the CAMERA, not "
+                    "to walls. From the crop, say where the object's front points as seen "
+                    "from the camera: toward the camera (0), away from it so you see its back "
+                    "(180), or side-on to the camera with its front pointing to the LEFT or to "
+                    "the RIGHT of the image (90 or -90, by the clockwise-from-above rule "
+                    "below). Name the case in your reasoning, e.g. 'side-on, front pointing "
+                    "left'. For a vehicle the front is the nose (headlights, grille, "
+                    "windscreen); for a bench, the side you sit facing; for a booth or kiosk, "
+                    "its door or window. Objects in a row (parked cars, benches) usually share "
+                    "one axis: check the neighbours and any painted bays in Image 1. Return the "
+                    "nearest valid value; the exact angle is fitted afterwards from the outline.")
 
     prompt = f"""You are a 3D scene layout assistant refining the placement of a **{obj_type}**.
 
@@ -6885,8 +7372,14 @@ Interior design rule for this object type:
    Current estimate: width={est_w:.2f} m, height={est_h:.2f} m, depth={est_d:.2f} m.
    If current looks correct, repeat the same values.
 
+3. **Square to the room**: In the photo, does the {obj_type} stand square to the room,
+   with its edges (or, for a round piece, its seat/front) parallel to the walls, or is
+   it turned at an angle to them (an armchair angled toward a coffee table, a chair
+   pulled out at a slant, a piece set diagonally in a corner)?  Answer true for
+   square, false for angled.  Judge from the photo, not from the object type.
+
 Respond with ONLY a JSON object, no markdown:
-{{"rotation_deg": 0, "width_m": {est_w:.2f}, "height_m": {est_h:.2f}, "depth_m": {est_d:.2f}, "notes": "one-sentence reasoning"}}"""
+{{"rotation_deg": 0, "width_m": {est_w:.2f}, "height_m": {est_h:.2f}, "depth_m": {est_d:.2f}, "square_to_room": true, "notes": "one-sentence reasoning"}}"""
 
     # Build message content: scene image first (context), then crop
     content: list[dict] = [{"type": "text", "text": prompt}]
@@ -8091,6 +8584,15 @@ def save_placed_geometry(output_dir: Path, placements: list[dict]) -> None:
     furn_dir = output_dir / "furniture"
     furn_dir.mkdir(parents=True, exist_ok=True)
 
+    # room width (x of the right wall) for the right-wall snap
+    _save_room_w = None
+    try:
+        _wo = Path(output_dir) / "walls.obj"
+        if _wo.exists():
+            _save_room_w = max(float(l.split()[1]) for l in open(_wo) if l.startswith("v "))
+    except Exception:
+        _save_room_w = None
+
     all_meshes: list[trimesh.Trimesh] = []
 
     # Load base scene (walls + wall-mounted objects)
@@ -8164,11 +8666,10 @@ def save_placed_geometry(output_dir: Path, placements: list[dict]) -> None:
         # Objects positioned by facing_toward (chair at desk) aren't wall-bound
         if p.get("_facing_applied"):
             wall_aff = "centre"
-        _FLUSH_TYPES_S = {"sofa", "armchair", "bookcase", "cabinet", "desk", "bed"}
-        s_back_flush = p.get(
-            "back_flush",
-            wall_aff != "centre" and p.get("type", "") in _FLUSH_TYPES_S,
-        )
+        # Every piece the layout puts against a wall touches it (the live placement
+        # and preview paths already flush all of them; this bake flushed only six
+        # types and left the rest -- TV cabinets, vanities, consoles, tubs -- 5 cm off).
+        s_back_flush = p.get("back_flush", wall_aff in ("back", "left", "right"))
         if p.get("skip_floor_transform"):
             verts = mesh.vertices.astype(np.float64).copy()
             verts[:, 1] = 0.0   # flatten to floor
@@ -8177,6 +8678,7 @@ def save_placed_geometry(output_dir: Path, placements: list[dict]) -> None:
             verts = _apply_floor_transform(
                 mesh.vertices, bounds, scale, R, pos,
                 wall_affinity=wall_aff, back_flush=s_back_flush,
+                room_w=_save_room_w,     # without it the right-wall snap never ran
                 obb_R=s_obb_R,
                 skip_level_base=bool(p.get("flat_on_floor")),
                 skip_wall_snap=bool(p.get("_pos_override")),
@@ -8579,6 +9081,31 @@ def run(output_dir: str | Path, n_objects: int = 0, carpet_only: bool = False,
     # into canonical GLBs (objects_detilted/) can introduce tilt artifacts that
     # prevent objects from sitting flat on the floor.
     # The detilt_results front_local_axis is still read for front detection.
+    # Canonicalize all pieces together first (independent VLM front checks; the loop
+    # below then finds each .canon.glb ready).  SCENEWEAVE_VLM_PARALLEL workers.
+    if os.environ.get("SCENEWEAVE_CANON_OBJECTS", "1") != "0":
+        _jobs = []
+        for entry in to_place:
+            gf = entry.get("glb_file", "")
+            t_ = str(entry.get("type", ""))
+            if not gf or entry.get("wall_mounted") or entry.get("is_carpet") or "rug" in t_ or "carpet" in t_:
+                continue
+            sa = Path(gf) if Path(gf).is_absolute() else (out_root / "furniture" / gf)
+            if sa.exists():
+                cr = _own_crop(out_root, entry)
+                _jobs.append((sa, cr, t_.replace("_", " ")))
+        if len(_jobs) > 1:
+            from concurrent.futures import ThreadPoolExecutor
+            from object_placement.canonical_objects import canonicalize as _canon_pf
+            _nw = max(1, int(os.environ.get("SCENEWEAVE_VLM_PARALLEL", "4")))
+            def _pf(j):
+                try:
+                    _canon_pf(j[0], j[1], j[2], ask_front=use_vlm)
+                except Exception as _e:
+                    print(f"  [canon_obj] prefetch {j[0].name}: {_e}")
+            with ThreadPoolExecutor(_nw) as _ex:
+                list(_ex.map(_pf, _jobs))
+
     for entry in to_place:
         gf = entry.get("glb_file", "")
         if not gf:
@@ -8620,6 +9147,23 @@ def run(output_dir: str | Path, n_objects: int = 0, carpet_only: bool = False,
                 if fla:
                     print(f"  [glb_resolve] idx={entry.get('index')}: "
                           f"detilt front={fla} (using raw mesh, not canonical)")
+        # Canonical frame (object_placement/canonical_objects.py): level base, footprint
+        # on X (width) / Z (depth), front turned to +Z.  Placement then only decides
+        # where that front points in the room.  SCENEWEAVE_CANON_OBJECTS=0 skips it.
+        if (not _is_wm and not entry.get("is_carpet") and src_abs.exists()
+                and os.environ.get("SCENEWEAVE_CANON_OBJECTS", "1") != "0"
+                and "rug" not in str(entry.get("type", "")) and "carpet" not in str(entry.get("type", ""))):
+            try:
+                from object_placement.canonical_objects import canonicalize as _canon
+                _crop = _own_crop(out_root, entry)
+                _ci = _canon(src_abs, _crop, str(entry.get("type", "")).replace("_", " "),
+                             ask_front=use_vlm)
+                if _ci and _ci.get("glb"):
+                    src_abs = Path(_ci["glb"])
+                    entry["_canon_has_front"] = bool(_ci.get("has_front"))
+                    entry["_canon_round"] = bool(_ci.get("round"))
+            except Exception as _ce:
+                print(f"  [canon_obj] idx={entry.get('index')}: skipped ({_ce})")
         entry["glb_file"] = str(src_abs)
 
     # Minimum floor distance between two placed objects of the same type (m).
@@ -9184,6 +9728,9 @@ def run(output_dir: str | Path, n_objects: int = 0, carpet_only: bool = False,
                                         use_vlm=use_vlm)
             if p is None:
                 continue
+            for _vk in ("_vlm_size_m", "_vlm_size_converged", "_vlm_square_to_room", "attrs"):
+                if entry.get(_vk) is not None and p.get(_vk) is None:
+                    p[_vk] = entry[_vk]          # kept for the height floor and the scale check
 
             # ── Capture silhouette anchor RIGHT NOW, before any refinement ────
             # `compute_floor_placement` returns the position derived from the
@@ -9540,7 +10087,7 @@ def run(output_dir: str | Path, n_objects: int = 0, carpet_only: bool = False,
                                          or (entry or {}).get("_vlm_size_converged")),
                     mask_fill=_mask_fill_ratio(out_root, entry or {}),
                     exempt_collision_idxs=_exempt,
-                    is_low_surface=p.get("type", "").lower().replace("-", "_") in _LOW_SURFACE_TYPES,
+                    is_low_surface=_is_low_surface(p),
                     local_front=np.array(p.get("_local_front", [0, 0, -1]), dtype=np.float64),
                     scale_lock=bool(p.get("_banquette_turn")),
                     info=_ma_info,
@@ -9603,7 +10150,7 @@ def run(output_dir: str | Path, n_objects: int = 0, carpet_only: bool = False,
                                          or (entry or {}).get("_vlm_size_converged")),
                     mask_fill=_mask_fill_ratio(out_root, entry or {}),
                     exempt_collision_idxs=_exempt,
-                    is_low_surface=p.get("type", "").lower().replace("-", "_") in _LOW_SURFACE_TYPES,
+                    is_low_surface=_is_low_surface(p),
                     local_front=np.array(p.get("_local_front", [0, 0, -1]), dtype=np.float64),
                     scale_lock=bool(p.get("_banquette_turn")),
                     info=_ma_info,
@@ -10089,7 +10636,7 @@ def run(output_dir: str | Path, n_objects: int = 0, carpet_only: bool = False,
                     if _wm_nearby:
                         # Render preview of current placement
                         _rp_prev = _render_object_preview(p, cam, out_root, placements)
-                        _ref_cands = [
+                        _ref_cands = ([Path(os.environ["SCENEWEAVE_REF_IMAGE"])] if os.environ.get("SCENEWEAVE_REF_IMAGE") else []) + [
                             out_root / "wall_mounted" / "placements" / "render_objects_placed.png",
                             out_root / "render_final.png",
                             out_root / "render.png",
@@ -10410,7 +10957,12 @@ If position looks approximately correct, set position_correct=true."""
         if _desk_h < 0.1 or _chair_h < 0.1:
             continue
         _ratio = _chair_h / _desk_h
-        if _ratio > 1.5:
+        _vc = _vlm_wins(_ch)
+        if _ratio > 1.5 and _vc and _chair_h <= 1.25 * _vc[1]:
+            print(f"  [chair_height] idx={_ch.get('index')} ({_ch.get('type')}) "
+                  f"ratio {_ratio:.2f} to the desk, but its height matches the VLM's "
+                  f"{_vc[1]:.2f} m — kept")
+        elif _ratio > 1.5:
             _max_chair_h = _desk_h * 1.3
             _h_scale = _max_chair_h / _chair_h
             _old_s = float(_ch["scale"][0])
@@ -11440,6 +11992,19 @@ If position looks approximately correct, set position_correct=true."""
         _dev = float(np.sqrt((_cx - _ox) ** 2 + (_cz - _oz) ** 2))
         if _dev <= _FINAL_MAX_DEV:
             continue
+        # The silhouette, not the anchor point, is the truth the anchor stands
+        # for: keep a drift that matches the mask better than the pull-back
+        # does (a later step that moved a piece back onto its mask would
+        # otherwise be undone by an anchor fitted in the wrong place).
+        _ratio_chk = _FINAL_MAX_DEV / _dev
+        _iou_pair = _silhouette_iou_at(
+            _fp, cam, out_root,
+            [(_cx, _cz), (_ox + (_cx - _ox) * _ratio_chk, _oz + (_cz - _oz) * _ratio_chk)])
+        if _iou_pair is not None and _iou_pair[0] >= _iou_pair[1] + 0.02:
+            print(f"  [final_anchor] idx={_fp.get('index')} ({_fp.get('type')}) "
+                  f"drift {_dev:.3f}m kept: silhouette IoU {_iou_pair[0]:.2f} here vs "
+                  f"{_iou_pair[1]:.2f} pulled back to the anchor")
+            continue
         # If collision-resolution moved this piece deliberately to clear a
         # neighbour, pulling it back to the anchor would recreate the overlap.
         # Try the full clamp first; if that creates a new collision, walk the
@@ -11697,7 +12262,8 @@ If position looks approximately correct, set position_correct=true."""
         if cp is not None:
             # Mask-iterative alignment: project quad to 2D, compare with
             # segmentation mask, adjust position + per-axis scale to match.
-            cp = _carpet_mask_align(cp, cam)
+            if not cp.get("_silh_rect"):          # the silhouette rect is already exact
+                cp = _carpet_mask_align(cp, cam)
             # VLM texture orientation check: ensure stripes/pattern match reference
             _orient_preview = _render_carpet_preview(cp, cam, out_root)
             if use_vlm and _orient_preview is not None:
@@ -11710,6 +12276,7 @@ If position looks approximately correct, set position_correct=true."""
                 # fire until the photo was offered first.
                 _orient_ref = next(
                     (rp for rp in [
+                        (Path(os.environ["SCENEWEAVE_REF_IMAGE"]) if os.environ.get("SCENEWEAVE_REF_IMAGE") else None),
                         (Path(base_image_path) if base_image_path else None),
                         out_root / f"{out_root.name}.png",
                         out_root / "wall_mounted" / "placements" / "render_objects_placed.png",
@@ -11725,7 +12292,7 @@ If position looks approximately correct, set position_correct=true."""
                         # Rotating corners would swap width/depth for non-square carpets.
                         cp["_tex_rotation_deg"] = rot_corr
                         print(f"  [carpet] texture orientation corrected by {rot_corr}°")
-                    if foot_corr == 90:
+                    if foot_corr == 90 and not cp.get("_silh_rect"):
                         # The RECTANGLE itself is a quarter-turn out: rebuild the
                         # quad with its in-plane axes swapped about the centre.
                         # The texture check above cannot fix this — it only turns
@@ -12313,6 +12880,7 @@ If position looks approximately correct, set position_correct=true."""
     # Raise under-tall surface furniture (side/coffee tables, desks) to a
     # plausible height relative to the larger pieces — Y-only, so footprint and
     # the clamp above are unaffected.
+    _vlm_height_floor(placements, out_root)
     _enforce_min_surface_height(placements)
     # Keep free-standing objects inside the room (diagonal views can back-project
     # a centre object's position past a wall).
@@ -12427,8 +12995,12 @@ If position looks approximately correct, set position_correct=true."""
                 # A side table wedged behind sofas is mostly occluded, so its
                 # silhouette gives no reliable size — cap its footprint to a sane
                 # side-table max (0.60 m) on top of clearing collisions/walls.
-                _oversized = (float(_p["size_m"].get("width_m", 0)) > 0.60
-                              or float(_p["size_m"].get("depth_m", 0)) > 0.60)
+                _cap = 0.60
+                _v = _vlm_wins(_p)
+                if _v:
+                    _cap = max(_cap, 1.1 * max(_v[0], _v[2]))   # VLM saw it bigger
+                _oversized = (float(_p["size_m"].get("width_m", 0)) > _cap
+                              or float(_p["size_m"].get("depth_m", 0)) > _cap)
                 # Acceptable: touching (<=12% footprint overlap), inside walls,
                 # and not oversized.
                 if _worst <= 0.12 and _wall_over <= 0.02 and not _oversized:
@@ -12488,6 +13060,20 @@ If position looks approximately correct, set position_correct=true."""
             except Exception:
                 pass
     _vggt_rect_yaw(placements, out_root)
+    _room_axis_snap(placements)
+    # Outdoors there are no room axes, so an object can stand at any angle, while
+    # the VLM orientation pick only offers 0/90/180/270.  Keep the front the VLM
+    # chose and fit the yaw around it to the object's filled mask outline; for a
+    # rotationally symmetric piece the outline score is flat and the yaw is kept.
+    # SCENEWEAVE_OUTDOOR_FINE_YAW=0 turns it off.
+    try:
+        _outdoor_now = __import__("scene_mode").is_outdoor(out_root)
+    except Exception:
+        _outdoor_now = False
+    if _outdoor_now and os.environ.get("SCENEWEAVE_OUTDOOR_FINE_YAW", "1") != "0":
+        for _lp in placements:
+            if not (_lp.get("is_carpet") or _lp.get("wall_mounted")):
+                _outdoor_yaw_fit(_lp, cam, out_root)
     # Fine-yaw refine AFTER the lateral pin: with lateral position now correct the
     # projected mesh overlaps its mask, so the silhouette IoU is meaningful and the
     # coarse 4-cardinal pick can actually decide "keep vs rotate 90° L/R" per object.

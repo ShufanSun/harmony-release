@@ -74,8 +74,7 @@ def _reinpaint_opaque(output_dir: Path, idx: int) -> Path | None:
 #     wall art (crochet, tapestry, sculpture) should be detected as "other"
 #     (or another non-planar type) so it falls through to 3D generation.
 _WINDOW_PLANE_TYPES = {"window", "door", "art", "painting", "frame"}
-# 12-18: other flat wall pieces (the desk scene's chalkboard went to Hunyuan from a
-# perspective crop with the occluders bitten out, so it came out skewed and ragged,
+# Other flat wall pieces (a board sent to Hunyuan from a perspective crop with the occluders bitten out, so it came out skewed and ragged,
 # not flat on the wall).  Any type containing one of these words is a flat plane.
 _FLAT_WALL_WORDS = ("chalkboard", "blackboard", "whiteboard", "board", "poster", "map",
                     "calendar", "canvas", "print", "picture", "photo", "artwork",
@@ -160,6 +159,11 @@ def run(wall_mounted_dir: str | Path,
 
         if glb_path.exists() and not force:
             print(f"  reusing existing {glb_path.name}")
+            try:   # an older canonicalized mesh kept its turn in the node transform
+                from object_placement.canonical_axes import bake_node_transforms
+                bake_node_transforms(glb_path)
+            except Exception:
+                pass
             seg["glb_file"] = str(glb_path.relative_to(wm_dir))
             success += 1
             continue

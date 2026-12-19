@@ -1,4 +1,4 @@
-"""Closed-loop lighting match on the FINAL Blender Cycles render (12-18).
+"""Closed-loop lighting match on the FINAL Blender Cycles render.
 
 Why: the VLM refine loop grades a 2D "lights-only" preview (glow halos pasted on
 the base composite), not the Cycles render the user sees, and the old exposure

@@ -169,6 +169,10 @@ An earlier stage was SUPPOSED to place these, but stages fail silently, so
 do not assume something was handled elsewhere — if it is in the photo and
 not in the render, report it.
 
+If a missing object rests on furniture (a vase on a side table, books on a
+shelf) and that furniture is ALSO missing from IMAGE 2, report the furniture
+too, as its own entry with its own box: the object cannot be placed without it.
+
 EXCLUDE only these, which are already placed:
   {already_placed}
 

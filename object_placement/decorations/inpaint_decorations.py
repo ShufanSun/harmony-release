@@ -630,9 +630,8 @@ def run(output_dir: str | Path, no_vlm: bool = False,
                     break
         if not description:
             description = obj_desc
-        # 12-18: a text-driven regeneration with only the bare name ("pizza box")
-        # invents the object: the living room's EMPTY open white cardboard pizza box
-        # came back as a dark-grey box holding a pepperoni pizza.  Describe what the
+        # A text-driven regeneration with only the bare name invents the object
+        # (an empty box can come back full, in the wrong colour).  Describe what the
         # photo crop actually shows, and let that description own the colour.
         _vlm_desc = False
         if (text_only or seg.get("inpaint_text_driven")) and \

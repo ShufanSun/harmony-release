@@ -214,7 +214,7 @@ def _shell_depth_scale(ref_depth: np.ndarray, render_depth: np.ndarray,
 
     Every VGGT run picks its own depth scale.  The photo and each per-object
     render are separate runs, so their depths differ by a few to 15 percent
-    (measured on the living room: 0.99–1.10 per render) — and
+    (e.g. 0.99–1.10 per render) — and
     render_diff_refine_placement used to difference them as if they shared
     one scale, turning that into a fake object shift.  Both images show the
     same room shell, so its pixels give the ratio."""
@@ -310,7 +310,7 @@ def compute_pseudo_to_metric_polyfit(scene_dir: Path | str,
     valid_pd = (pd_pix > 0) & np.isfinite(pd_pix)
     # Only bare room-shell pixels: a furniture pixel's VGGT depth is the
     # object's, but the ray-cast gives the wall behind it, which pairs two
-    # different surfaces and bends the fit (bathroom R^2 = 0.45).
+    # different surfaces and bends the fit (R^2 drops sharply).
     if os.environ.get("SCENEWEAVE_VGGT_SHELL_ONLY", "1") == "1":
         _obj = _object_union_mask(scene_dir, pseudo_depth.shape)
         if (~_obj).mean() > 0.05:
@@ -919,11 +919,22 @@ def render_diff_refine_placement(
         p.setdefault("_vggt_refine", {})["status"] = "render_missing"
         return p
 
-    # 2. Run VGGT (cache per-idx so repeated calls reuse the result).
+    # 2. Run VGGT (cache per-idx so repeated calls reuse the result) — but only
+    # for the SAME render: the cache is keyed by the render's bytes, so a moved
+    # object, a re-segmentation that renumbers indices or a resumed run never
+    # reads depth from an older render (a stale depth can push an object
+    # tens of cm into the wall).
+    import hashlib
+    _sha = hashlib.sha1(render_path.read_bytes()).hexdigest()
+    _sha_file = vggt_cache / "render.sha1"
+    if (vggt_cache / "depth_0.npy").exists() and (
+            not _sha_file.exists() or _sha_file.read_text().strip() != _sha):
+        (vggt_cache / "depth_0.npy").unlink()
     if not (vggt_cache / "depth_0.npy").exists():
         try:
             from floorplan.vggt_estimates.inference import run as vggt_run
             vggt_run([str(render_path)], out_dir=str(vggt_cache))
+            _sha_file.write_text(_sha)
         except Exception as _ve:
             p.setdefault("_vggt_refine", {})["status"] = f"vggt_failed: {_ve}"
             return p

@@ -71,6 +71,20 @@ _RECONSTRUCT_TYPES = {
     "bed", "sofa", "sectional", "couch", "loveseat", "daybed",
     "dining_table", "desk", "cabinet", "wardrobe", "dresser", "sideboard",
 }
+
+
+def _is_reconstruct_type(seg: dict) -> bool:
+    """Large piece for the reconstruct path: VLM kind bed/sofa/desk/storage, or a
+    table that is not low; the type-name set above is the fallback without attrs.
+    Small bedside/side pieces stay on the faithful path either way."""
+    from object_placement.object_attrs import attrs, kind_in, flag
+    t = str(seg.get("type", "")).lower()
+    if any(w in t for w in ("nightstand", "bedside", "side_table", "end_table")):
+        return False
+    if attrs(seg).get("kind") == "table":
+        return flag(seg, "low", True) is False
+    return kind_in(seg, ("bed", "sofa", "desk", "storage"), _RECONSTRUCT_TYPES,
+                   skip_words=("lamp", "chair", "sofa_table", "flower_bed", "organizer"))
 _RECONSTRUCT_DESCRIPTOR = {
     "bed":          "a headboard, a full rectangular mattress with bedding, and the bed frame/base, normal bed proportions",
     "sofa":         "a full seat, back cushions, both armrests, and a visible base/legs",
@@ -622,6 +636,16 @@ def _vlm_quality_check(result: Image.Image, obj_type: str,
 _STRIP_PILLOW_TYPES = {"sofa", "couch", "sectional", "loveseat", "daybed"}
 
 
+def _is_strip_pillow_type(seg: dict) -> bool:
+    """Sofa-like seating (VLM kind "sofa", or a daybed); the set above is the
+    fallback for segments without attrs."""
+    from object_placement.object_attrs import kind_in
+    if "daybed" in str(seg.get("type", "")).lower():
+        return True
+    return kind_in(seg, ("sofa",), _STRIP_PILLOW_TYPES,
+                   skip_words=("sofa_table", "sofa table"))
+
+
 def _vlm_has_pillows(result: Image.Image, obj_type: str) -> bool:
     """Ask the VLM whether the generated seating still has any loose/decorative
     THROW pillows resting on it (vs the fixed seat/back cushions that are part of
@@ -848,7 +872,8 @@ def _call_edit(canvas: Image.Image | None, obj_type: str, phrase: str,
                crop: Image.Image | None = None,
                masked_canvas: Image.Image | None = None,
                prompt_override: str | None = None,
-               reconstruct_mode: bool = False) -> Image.Image | None:
+               reconstruct_mode: bool = False,
+               strip_pillows: bool | None = None) -> Image.Image | None:
     """Generate a complete furniture image, with VLM quality-check retries.
 
     The canvas reference is ALWAYS used — never dropped — because even a sparse
@@ -1059,7 +1084,9 @@ def _call_edit(canvas: Image.Image | None, obj_type: str, phrase: str,
         # keeps the decorative throw pillows.  Run focused removal edits on the
         # RESULT (strong "no throw pillows" prompt, high CFG), verifying with the
         # VLM until the seat is pillow-free.  Beds are excluded — they keep pillows.
-        if obj_type in _STRIP_PILLOW_TYPES and not reconstruct_mode:
+        if strip_pillows is None:
+            strip_pillows = obj_type in _STRIP_PILLOW_TYPES
+        if strip_pillows and not reconstruct_mode:
             return _strip_pillows(result, obj_type, colour=colour, material=material)
 
         # VLM quality check — skip for types whose output is reliably
@@ -1373,8 +1400,9 @@ def run(output_dir: str | Path,
         result = _call_edit(canvas, obj_type, phrase,
                             crop=crop_img, masked_canvas=masked_canvas,
                             prompt_override=prompt_override,
+                            strip_pillows=_is_strip_pillow_type(seg),
                             reconstruct_mode=((has_bbox_fallback
-                                               and obj_type in _RECONSTRUCT_TYPES)
+                                               and _is_reconstruct_type(seg))
                                               # Hunyuan could not mesh the crop:
                                               # text-driven (cfg >= 7) reconstruction
                                               or bool(seg.get("inpaint_text_driven"))))
