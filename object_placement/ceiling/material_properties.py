@@ -12,7 +12,7 @@ Reuses the furniture material core (estimate_material / apply_to_glb).
 
 Usage:
     python -m object_placement.ceiling.material_properties \\
-        --output-dir outputs/_HARMONY300/complicated/living_room9
+        --output-dir outputs/my_room
 """
 from __future__ import annotations
 
@@ -42,6 +42,12 @@ def run(output_dir: str | Path, verbose: bool = True) -> dict:
         raise FileNotFoundError(f"ceiling/objects not found: {obj_dir}")
 
     glbs = sorted(obj_dir.glob("inpaint_*.glb"))
+    # SCENEWEAVE_ONLY_SEGMENTS: materials only for the named segments.
+    from object_placement import only_segments as _only
+    _sel = _only.selected("ceiling")
+    if _sel is not None:
+        glbs = [p for p in glbs if _only.index_in_name(p.stem) in _sel]
+        print(f"[ceil-material] only segments {sorted(_sel)} ({len(glbs)} GLB(s))")
     materials: dict[str, dict] = {}
     print(f"[ceil-material] estimating materials for {len(glbs)} ceiling object(s) …")
     for glb in glbs:
@@ -67,6 +73,8 @@ def run(output_dir: str | Path, verbose: bool = True) -> dict:
                   f"  → {'GLB updated' if applied else 'GLB unchanged'}")
 
     sidecar = cdir / "material_properties.json"
+    if _sel is not None:
+        materials = _only.merge_sidecar(sidecar, materials)
     sidecar.write_text(json.dumps(materials, indent=2))
     print(f"[ceil-material] wrote {sidecar.relative_to(out)} ({len(materials)} objects)")
     return materials

@@ -14,10 +14,10 @@ Saves (never overwrites existing files):
   <scene>/render_ref_texture.png      (full re-render with reference textures)
 
 Usage (standalone):
-    python -m floorplan.texture_from_reference --scene outputs/Demo/living_room9
+    python -m floorplan.texture_from_reference --scene outputs/my_room
 
 Usage (pipeline — add "texture_from_reference" to --stages):
-    python main.py --rerun-dir outputs/Demo/living_room9 --stages texture_from_reference
+    python main.py --rerun-dir outputs/my_room --stages texture_from_reference
 """
 from __future__ import annotations
 
@@ -411,11 +411,11 @@ def _complete_uv_texture(tex: np.ndarray, invalid: np.ndarray,
         # shadows all look alike to colour/edge/chroma metrics):
         #   default (uniform): _floor_uniform_tile mirror-tiles ONE clean low-variance
         #     patch over the WHOLE floor. Best for uniform marble whose backprojection
-        #     is contaminated/warp-shattered (rgb_003431) — replaces the mess. But it
+        #     is contaminated/warp-shattered — replaces the mess. But it
         #     strips real tile patterns (grout/diamonds) into featureless stripes.
         #   SCENEWEAVE_FLOOR_PRESERVE=1: _floor_exemplar_tile keeps the real visible
         #     pixels and tiles only the holes — preserves a genuine tile/plank pattern
-        #     (rgb_003477). Use when the backprojected floor is clean + patterned.
+        #     Use when the backprojected floor is clean + patterned.
         import os as _os2
         preserve = bool(_os2.environ.get("SCENEWEAVE_FLOOR_PRESERVE"))
         if preserve:
@@ -1240,11 +1240,11 @@ def main() -> None:
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     ap.add_argument("--scene", required=True,
-                    help="Scene output directory (e.g. outputs/Demo/living_room9)")
+                    help="Scene output directory (e.g. outputs/my_room)")
     ap.add_argument("--bg-image", default=None,
                     help="Optional empty-room / background-only image to use as "
                          "the texture source instead of the scene's reference photo "
-                         "(e.g. outputs/empty_rooms_gpt2/living_room9.png)")
+                         "(e.g. outputs/empty_rooms/my_room.png)")
     ap.add_argument("--no-clean", dest="clean", action="store_false",
                     help="Disable the default deterministic defect-removal + "
                          "delighting on each baked texture.")

@@ -29,12 +29,12 @@ Coordinate conventions
 Usage
 -----
     from floorplan.vggt_estimates.align_to_walls import align_camera, save_camera
-    cam = align_camera("outputs/vggt_office5", "outputs/office5_pipeline")
-    save_camera(cam, "outputs/office5_pipeline/camera_vggt.json")
+    cam = align_camera("outputs/vggt_my_room", "outputs/my_room")
+    save_camera(cam, "outputs/my_room/camera_vggt.json")
 
     python -m floorplan.vggt_estimates.align_to_walls \\
-        --vggt-out  outputs/vggt_office5 \\
-        --walls-out outputs/office5_pipeline
+        --vggt-out  outputs/vggt_my_room \\
+        --walls-out outputs/my_room
 """
 from __future__ import annotations
 
@@ -2619,7 +2619,7 @@ def align_camera(
         if cam.get("_floor_first_vlm_fallback"):
             # floor_first rejected the VGGT anchor as untrustworthy and returned
             # the VLM camera; pinning that camera to the same anchor would undo
-            # the fallback (bathroom: ~32 deg yaw onto the wrong corner).
+            # the fallback (e.g. ~32 deg yaw onto the wrong corner).
             print("[align] floor_first fell back to the VLM camera — "
                   "skipping the post-alignment look_at pin")
             _saved_mesh_anchor = None

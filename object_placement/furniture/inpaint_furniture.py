@@ -6,7 +6,8 @@ Takes the canvas images produced by segment_furniture.py (object on grey
 background, possibly occluded or low-res) and asks Qwen image-edit to:
   • generate a sharp high-resolution, fully complete version of the object
   • use the canvas as a reference for shape, colour, material, and style
-  • remove decorative clutter (pillows, books, lamps) left on top
+  • leave out the items resting on it that the decoration stage places
+    separately (greyed out of the reference)
   • render the object in isolation on a solid grey background
 
 Pipeline:
@@ -44,6 +45,8 @@ VLM_API_URL  = "http://localhost:8080/v1/chat/completions"
 
 # Route VLM chat through the shared backend router (Qwen local / gpt-5.5 NVIDIA).
 from object_placement.vlm_backend import vlm_post as _vlm_post
+from object_placement.object_traits import any_trait, stays_with_support, trait
+from object_placement.prompt_text import shorten
 OBJ_IMG_SIZE = 512    # output resolution
 EDIT_STEPS   = 20
 MAX_RETRIES  = 2      # max quality-check retries before accepting
@@ -52,10 +55,15 @@ MAX_RETRIES  = 2      # max quality-check retries before accepting
 # check entirely (shape/texture are straightforward to recover from reference).
 _ALWAYS_SKIP_QC: set[str] = set()  # nothing skipped unconditionally
 
-# Types that skip the quality check only when the canvas is large / not heavily
-# occluded (fg ≥ _GOOD_CANVAS_FG).  With a clear reference the model just needs
-# to enhance details, not be judged for shape correctness.
-_SKIP_QC_IF_GOOD = {"sofa", "bed", "bookcase", "cabinet", "armchair"}
+# Pieces that skip the quality check only when the canvas is large / not heavily
+# occluded (fg ≥ _GOOD_CANVAS_FG): beds, box-shaped storage and upholstered
+# seating.  With a clear reference the model just needs to enhance details, not
+# be judged for shape correctness.
+def _skip_qc_if_good(t: str) -> bool:
+    return (any_trait(t, "bed", "storage_box")
+            or (trait(t, "seating") and trait(t, "upholstered")))
+
+
 # Below this visible fraction the crop's pixel colour is mostly occluders, so
 # the short prompt describes the object from the VLM instead.
 _OCCLUDED_FG = 0.25
@@ -67,136 +75,70 @@ _GOOD_CANVAS_FG  = 0.35   # ≥35% foreground pixels = "large and not heavily oc
 # nightstands + lamps + the bed cut off at the frame edge) — the faithful path
 # clones that wide strip and Hunyuan makes a stripe mesh.  For these types we
 # instead RECONSTRUCT a single complete standalone object, text-driven.
-_RECONSTRUCT_TYPES = {
-    "bed", "sofa", "sectional", "couch", "loveseat", "daybed",
-    "dining_table", "desk", "cabinet", "wardrobe", "dresser", "sideboard",
-}
-_RECONSTRUCT_DESCRIPTOR = {
-    "bed":          "a headboard, a full rectangular mattress with bedding, and the bed frame/base, normal bed proportions",
-    "sofa":         "a full seat, back cushions, both armrests, and a visible base/legs",
-    "dining_table": "a full rectangular top with all four legs",
-    "desk":         "a full flat rectangular top with normal legs/support",
-    "cabinet":      "a full rectangular body with doors/drawers and a flat top",
-    "wardrobe":     "a full tall rectangular cabinet with doors",
-    "dresser":      "a full rectangular chest of drawers",
-    "sideboard":    "a full low rectangular cabinet with doors/drawers",
-}
+def _reconstruct_type(t: str) -> bool:
+    """Large pieces: beds, sofas, box storage, tables chairs tuck under."""
+    return (any_trait(t, "bed", "storage_box", "chairs_tuck_under")
+            or (trait(t, "multi_seat") and trait(t, "upholstered")))
+
 
 # ── Per-type generation descriptors ──────────────────────────────────────────
 
-# Completion instructions per type: what to extend/fill in and what to remove.
-# The model sees a canvas where the object sits on a plain grey background —
-# grey areas are "missing" regions that must be filled to complete the object.
-_TYPE_DESCRIPTOR: dict[str, str] = {
-    "sofa": (
-        "isolate the sofa from this scene — remove the room background, wall, floor, and any other furniture; "
-        "complete any occluded parts of the sofa (backrest, armrests, seat, legs) by inferring from visible regions; "
-        "KEEP the sofa's overall silhouette EXACTLY as shown — if it is a STRAIGHT sofa, keep it straight; "
-        "do NOT turn it into an L-shaped, sectional, or corner sofa, and do not add extra seats or a chaise; "
-        "KEEP the sofa's throw pillows, cushions, and any blanket or throw draped on it EXACTLY as shown "
-        "(same colours, count, and placement) — do NOT remove them, they are part of the sofa's look; "
-        "remove only unrelated clutter that is NOT soft furnishing (remote control, books, magazines, cups, mugs); "
-        "result: a single complete sofa with its pillows and blanket on a plain grey background"
-    ),
-    "chair": (
-        "isolate the chair from this scene — remove the room background and all other furniture; "
-        "complete any hidden parts (seat, backrest, legs) by inferring from what is visible; "
-        "clear the seat of any objects; "
-        "result: a single complete chair on a plain grey background"
-    ),
-    "armchair": (
-        "isolate the armchair from this scene — remove background and surrounding furniture; "
-        "complete any occluded parts (seat, backrest, armrests, legs) from visible context; "
-        "it is a SINGLE-SEAT armchair with exactly ONE seat cushion — do NOT widen or extend "
-        "it into a two-seat loveseat or a multi-seat sofa; keep it one single chair; "
-        "remove pillows and throws; "
-        "result: a single complete single-seat armchair on a plain grey background"
-    ),
-    "coffee_table": (
-        "isolate the table from this scene — remove background, floor, and ALL other furniture "
-        "(chairs, sofas, stools, lamps — nothing else should remain); "
-        "complete any occluded surface areas (e.g. tabletop hidden behind a sofa) — "
-        "if the table is round, the top must be a full unbroken circle; "
-        "if legs are not visible or hidden by the floor/carpet, add appropriate thin legs "
-        "consistent with the table style; "
-        "preserve the exact shape, material, and colour of the visible parts; "
-        "result: ONLY a single complete table with legs visible on a plain grey background, no other objects"
-    ),
-    "dining_table": (
-        "isolate the dining table from this scene — remove background and surrounding objects; "
-        "complete any hidden tabletop area; "
-        "if legs are not visible or hidden, add appropriate legs consistent with the table style; "
-        "remove all dishes, objects, and settings from the surface; "
-        "result: a single complete dining table with all legs visible on a plain grey background"
-    ),
-    "desk": (
-        "isolate the desk from this scene — remove background, wall, and surrounding objects; "
-        "complete any hidden parts of the surface; "
-        "if legs or base are not visible, add appropriate legs consistent with the desk style; "
-        "remove all items from the desktop; "
-        "result: a single complete desk with legs visible on a plain grey background"
-    ),
-    "bookcase": (
-        "isolate the bookcase from this scene — remove background, wall, and surrounding objects; "
-        "complete any hidden portions of the frame and shelves; "
-        "shelves should be empty — remove books and decorations; "
-        "result: a single complete bookcase on a plain grey background"
-    ),
-    "cabinet": (
-        "isolate the cabinet from this scene — remove background and surrounding furniture; "
-        "complete any hidden panels, doors, or hardware; "
-        "clean top surface — no objects; "
-        "result: a single complete cabinet on a plain grey background"
-    ),
-    "bed": (
-        "isolate the bed from this scene — remove background and surrounding furniture; "
-        "complete any hidden portions of the frame, headboard, and mattress; "
-        "KEEP the bed's pillows, cushions, bedding, blanket and throws EXACTLY as shown "
-        "(same colours, count, and placement) — do NOT remove them, they are part of the "
-        "bed's look; "
-        "result: a single complete made bed with its pillows on a plain grey background"
-    ),
-    "plant": (
-        "isolate the plant or tree from this scene — remove background, wall, floor, and surrounding furniture; "
-        "complete any hidden portions (pot base, upper leaves, full stem height) from what is visible; "
-        "result: a single complete plant on a plain grey background"
-    ),
-    "carpet": (
-        "redraw this carpet as a flat rectangular pattern viewed from "
-        "DIRECTLY ABOVE — as if the camera is on the ceiling looking "
-        "straight down at the floor. The four edges of the carpet must be "
-        "perfectly horizontal and vertical, parallel to the image borders. "
-        "All four corners must be 90° right angles. NO perspective, NO "
-        "foreshortening, NO depth, NO tilt — every part of the carpet is "
-        "the same distance from the camera. "
-        "Use the visible pattern, weave, texture, fringe, and colour to "
-        "reconstruct the full carpet (fill in any region currently occluded "
-        "by furniture or shadows by extrapolating the existing pattern). "
-        "Output: a single complete axis-aligned rectangular carpet centred "
-        "on a plain grey (185,185,185) background. The carpet should fill "
-        "roughly 75–85 % of the image area with a clear grey border on all "
-        "four sides — the carpet does NOT touch any edge of the image."
-    ),
-    "rug": (
-        "redraw this rug as a flat rectangular pattern viewed from "
-        "DIRECTLY ABOVE — as if the camera is on the ceiling looking "
-        "straight down at the floor. The four edges must be perfectly "
-        "horizontal and vertical, parallel to the image borders. All four "
-        "corners must be 90° right angles. NO perspective, NO "
-        "foreshortening, NO depth, NO tilt. "
-        "Use the visible pattern, colour, and fringe to reconstruct the "
-        "full rug (fill in any region currently occluded by furniture or "
-        "shadows by extrapolating the existing pattern). "
-        "Output: a single complete axis-aligned rectangular rug centred on "
-        "a plain grey (185,185,185) background, filling roughly 75–85 % of "
-        "the image area with a clear grey border on all four sides."
-    ),
-    "other": (
-        "isolate this furniture piece from the scene — remove the room background and surrounding objects; "
-        "complete any occluded parts from visible context; "
-        "result: a single complete object on a plain grey background"
-    ),
-}
+# Completion instructions: what to extend/fill in and what to remove, built from
+# the object's traits.  The model sees a canvas where the object sits on a plain
+# grey background — grey areas are "missing" regions that must be filled to
+# complete the object.
+def _type_descriptor(obj_type: str) -> str:
+    t = obj_type.replace("_", " ")
+    if trait(obj_type, "floor_covering"):
+        return (
+            f"redraw this {t} as a flat rectangular pattern viewed from "
+            "DIRECTLY ABOVE — as if the camera is on the ceiling looking "
+            "straight down at the floor. The four edges must be perfectly "
+            "horizontal and vertical, parallel to the image borders. All four "
+            "corners must be 90° right angles. NO perspective, NO "
+            "foreshortening, NO depth, NO tilt — every part of it is "
+            "the same distance from the camera. "
+            "Use the visible pattern, weave, texture, fringe, and colour to "
+            f"reconstruct the full {t} (fill in any region currently occluded "
+            "by furniture or shadows by extrapolating the existing pattern). "
+            f"Output: a single complete axis-aligned rectangular {t} centred "
+            "on a plain grey (185,185,185) background, filling "
+            "roughly 75–85 % of the image area with a clear grey border on all "
+            f"four sides — the {t} does NOT touch any edge of the image."
+        )
+    parts = [
+        f"isolate the {t} from this scene — remove the room background, wall, floor, "
+        "and all other furniture (nothing else should remain)",
+        f"complete any occluded parts of the {t} by inferring from visible regions",
+        "preserve the exact shape, material, and colour of the visible parts",
+    ]
+    if trait(obj_type, "multi_seat"):
+        parts.append(f"KEEP the {t}'s overall silhouette EXACTLY as shown — do not "
+                     "change its shape (e.g. into an L or corner shape), and do not "
+                     "add extra seats or a chaise")
+    elif trait(obj_type, "seating"):
+        parts.append("it is a SINGLE seat — do NOT widen or extend it into a "
+                     "multi-seat piece")
+    if trait(obj_type, "bed") or trait(obj_type, "multi_seat"):
+        parts.append("KEEP its pillows, cushions, bedding, and any blanket or throw "
+                     "EXACTLY as shown (same colours, count, and placement) — they are "
+                     "part of its look; remove only unrelated clutter that is NOT soft "
+                     "furnishing (remote control, books, magazines, cups, mugs)")
+    elif trait(obj_type, "seating"):
+        parts.append("remove pillows and throws; clear the seat of any objects")
+    if trait(obj_type, "table"):
+        parts.append("complete any hidden area of the top — if the top is round, it "
+                     "must be a full unbroken circle; if legs are not visible, add "
+                     "appropriate legs consistent with its style; remove all items "
+                     "from the surface")
+    elif trait(obj_type, "storage_box"):
+        parts.append("complete any hidden panels, doors, shelves, or hardware; "
+                     "shelves and top should be empty — remove books, decorations "
+                     "and objects")
+    parts.append(f"result: a single complete {t} on a plain grey background, "
+                 "no other objects")
+    return "; ".join(parts)
+
 
 # ── Per-type negative prompts ─────────────────────────────────────────────────
 
@@ -211,99 +153,69 @@ _GLOBAL_NEG = (
     "distorted, warped, deformed"
 )
 
-_TYPE_NEG: dict[str, str] = {
-    "sofa": (
-        "blurry, low resolution, low quality, "
-        "remote control, book, magazine, tray, cup, mug, vase, lamp, "
-        "people, person sitting, room, wall, floor, background, "
-        "cropped, cut-off, incomplete, distorted"
-    ),
-    "chair": (
-        "blurry, low resolution, low quality, "
-        "throw pillow, decorative pillow, cushion on top, pillow on seat, blanket, throw, "
-        "people, person sitting, room, wall, floor, background, "
-        "cropped, cut-off, incomplete, distorted"
-    ),
-    "armchair": (
-        "blurry, low resolution, low quality, "
-        "throw pillow, decorative pillow, cushion on top, blanket, throw, "
-        "people, person sitting, room, wall, floor, background, "
-        "cropped, cut-off, incomplete, distorted"
-    ),
-    "coffee_table": (
-        "blurry, low resolution, low quality, "
-        "hole in surface, gap in tabletop, missing chunk, void in middle, incomplete disc, "
-        "chair, office chair, stool, seat, sofa, couch, other furniture, second object, "
-        "books, magazines, remote control, tray, bowl, vase, candle, cup, mug, "
-        "people, room, wall, floor, background, "
-        "cropped, cut-off, incomplete, distorted"
-    ),
-    "dining_table": (
-        "blurry, low resolution, low quality, "
-        "plates, glasses, cutlery, food, bowl, vase, candle, tablecloth, "
-        "people, room, wall, floor, background, "
-        "cropped, cut-off, incomplete, distorted"
-    ),
-    "desk": (
-        "blurry, low resolution, low quality, "
-        "monitor, keyboard, mouse, books, lamp, pen, cup, paper, notebook, phone, "
-        "people, room, wall, floor, background, "
-        "cropped, cut-off, incomplete, distorted"
-    ),
-    "bookcase": (
-        "blurry, low resolution, low quality, "
-        "books, decorations, vase, picture frame, plant, objects on shelves, "
-        "people, room, wall, floor, background, "
-        "cropped, cut-off, incomplete, distorted"
-    ),
-    "bed": (
-        "blurry, low resolution, low quality, "
-        "people, person lying, room, wall, floor, background, "
-        "cropped, cut-off, incomplete, distorted"
-    ),
-    "carpet": (
-        "blurry, low resolution, low quality, "
-        "two carpets, two rugs, multiple rugs, layered rugs, small rug on top, rug on rug, "
-        "second carpet, extra rug, stacked rugs, area rug on top of carpet, "
-        "perspective view, angled view, side view, oblique view, three-quarter view, "
-        "looking from above at an angle, isometric, axonometric, "
-        "3D depth, foreshortening, vanishing point, depth cues, "
-        "trapezoid shape, parallelogram, diamond shape, rhombus, kite shape, "
-        "tilted rectangle, rotated rectangle, tapered edges, narrowing edges, "
-        "non-parallel edges, edges converging, "
-        "rounded corners, soft corners, oval shape, circular shape, "
-        "different pattern, wrong colour, generic texture, invented design, "
-        "irregular shape, wavy edges, "
-        "off-centre, edge of image, touching the image edge, partial carpet, half carpet, "
-        "carpet only filling small area of frame, mostly grey background, "
-        "furniture on top, shadows, people, room, wall, floor visible beside it, "
-        "cropped, cut-off, incomplete"
-    ),
-    "rug": (
-        "blurry, low resolution, low quality, "
-        "two rugs, multiple rugs, layered rugs, small rug on top, rug on rug, second rug, "
-        "rounded corners, soft corners, different pattern, wrong colour, generic texture, "
-        "irregular shape, wavy edges, trapezoid, parallelogram, diamond shape, kite shape, "
-        "tilted rectangle, rotated rectangle, "
-        "perspective view, angled view, oblique view, foreshortening, vanishing point, "
-        "off-centre, partial rug, rug only filling small area of frame, mostly grey background, "
-        "furniture on top, shadows, people, room, wall, floor visible beside it, "
-        "cropped, cut-off, incomplete"
-    ),
-}
+_NEG_HEAD = "blurry, low resolution, low quality"
+_NEG_TAIL = ("people, room, wall, floor, background, "
+             "cropped, cut-off, incomplete, distorted")
+
+
+def _type_neg(obj_type: str) -> str:
+    """Negative prompt from the object's traits (_GLOBAL_NEG if none apply)."""
+    t = obj_type.replace("_", " ")
+    if trait(obj_type, "floor_covering"):
+        return (
+            "blurry, low resolution, low quality, "
+            f"two {t}s, multiple {t}s, layered {t}s, small {t} on top, "
+            f"second {t}, extra {t}, stacked {t}s, "
+            "perspective view, angled view, side view, oblique view, three-quarter view, "
+            "looking from above at an angle, isometric, axonometric, "
+            "3D depth, foreshortening, vanishing point, depth cues, "
+            "trapezoid shape, parallelogram, diamond shape, rhombus, kite shape, "
+            "tilted rectangle, rotated rectangle, tapered edges, narrowing edges, "
+            "non-parallel edges, edges converging, "
+            "rounded corners, soft corners, oval shape, circular shape, "
+            "different pattern, wrong colour, generic texture, invented design, "
+            "irregular shape, wavy edges, "
+            f"off-centre, edge of image, touching the image edge, partial {t}, "
+            f"{t} only filling small area of frame, mostly grey background, "
+            "furniture on top, shadows, people, room, wall, floor visible beside it, "
+            "cropped, cut-off, incomplete"
+        )
+    extra = []
+    if trait(obj_type, "seating") or trait(obj_type, "bed"):
+        extra.append("person sitting, person lying")
+    if trait(obj_type, "multi_seat"):
+        extra.append("remote control, book, magazine, tray, cup, mug, vase, lamp")
+    elif trait(obj_type, "seating"):
+        extra.append("throw pillow, decorative pillow, cushion on top, "
+                     "pillow on seat, blanket, throw")
+    if trait(obj_type, "low_table"):
+        extra.append("hole in surface, gap in tabletop, missing chunk, void in middle, "
+                     "incomplete disc, chair, stool, seat, sofa, other furniture, "
+                     "second object")
+    if trait(obj_type, "table") or trait(obj_type, "storage_box"):
+        extra.append("books, magazines, remote control, tray, bowl, vase, candle, "
+                     "cup, mug, plates, food, monitor, keyboard, picture frame, "
+                     "plant, objects on top, objects on shelves")
+    if not extra:
+        return _GLOBAL_NEG
+    return ", ".join([_NEG_HEAD] + extra + [_NEG_TAIL])
+
 
 # ── Per-type CFG scale ────────────────────────────────────────────────────────
 
-_TYPE_CFG: dict[str, float] = {
-    "carpet":       5.5,   # high: must follow reference pattern and corner geometry exactly
-    "rug":          5.5,
-    "sofa":         4.0,   # medium: preserve shape/colour, text cleans up surface
-    "armchair":     4.0,
-    "plant":        4.0,
-    "bookcase":     5.0,   # higher: need to fill empty shelves convincingly
-    "bed":          4.5,
-}
 _DEFAULT_CFG = 5.0
+
+
+def _type_cfg(obj_type: str) -> float:
+    """Higher for flat coverings (must follow the reference pattern and corner
+    geometry), lower for soft pieces whose shape/colour the reference anchors."""
+    if trait(obj_type, "floor_covering"):
+        return 5.5
+    if trait(obj_type, "bed"):
+        return 4.5
+    if trait(obj_type, "seating") and trait(obj_type, "upholstered"):
+        return 4.0
+    return _DEFAULT_CFG
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
 
@@ -371,7 +283,7 @@ def _dominant_colour(canvas: Image.Image) -> str:
 
     # A single median destroys anything patterned: a bold black-and-white rug
     # medians to mid-grey, and the prompt that reaches the editor becomes
-    # "grey woven fabric" — which is what flattened pexels_2343465's Moroccan
+    # "grey woven fabric" — which is what flattened a Moroccan
     # carpet into a plain pale slab.  The median is only a fair summary when
     # the object is roughly one colour.  Detect the two-tone case from the
     # luminance spread and name BOTH ends instead of averaging them away.
@@ -440,36 +352,20 @@ def _enforce_grey_border(
 
 # Material signatures: (hue_range_deg, saturation_range, value_range, label)
 # Checked in order; first match wins.
-_MATERIAL_TABLE: list[tuple[str, str]] = [
-    # type  →  material keyword
-    ("sofa",         "upholstered"),
-    ("armchair",     "upholstered"),
-    ("chair",        "upholstered"),
-    ("bed",          "upholstered"),
-    ("coffee_table", "wood"),
-    ("dining_table", "wood"),
-    ("desk",         "wood"),
-    ("bookcase",     "wood"),
-    ("cabinet",      "wood"),
-    ("carpet",       "woven fabric"),
-    ("rug",          "woven fabric"),
-    ("plant",        "organic"),
-]
-
 # Per-type material refinement based on dominant colour (heuristic)
 _LEATHER_COLOURS = {"black", "dark brown", "brown", "walnut", "charcoal", "dark grey"}
-_FABRIC_TYPES    = {"sofa", "armchair", "chair", "bed"}
 
 
 def _detect_material(obj_type: str, dominant_colour: str) -> str:
     """Return a material keyword to prepend to the generation prompt."""
-    if obj_type in _FABRIC_TYPES:
+    if trait(obj_type, "upholstered") and any_trait(obj_type, "seating", "bed"):
         if dominant_colour in _LEATHER_COLOURS:
             return "leather"
         return "fabric"
-    for t, mat in _MATERIAL_TABLE:
-        if t == obj_type:
-            return mat
+    if trait(obj_type, "floor_covering"):
+        return "woven fabric"
+    if any_trait(obj_type, "table", "storage_box"):
+        return "wood"
     return ""
 
 
@@ -557,7 +453,7 @@ def _vlm_describe_canvas(canvas: Image.Image, obj_type: str,
 
 
 _VLM_QUALITY_PROMPT = """\
-You are evaluating an AI-generated furniture image against a reference canvas.
+You are evaluating an AI-generated {kind} image against a reference canvas.
 
 The FIRST image is the reference canvas (segmented from a real room photo).
 The SECOND image is the AI-generated result.
@@ -583,13 +479,16 @@ Output ONLY the JSON, no markdown, no explanation.
 
 
 def _vlm_quality_check(result: Image.Image, obj_type: str,
-                       canvas: Image.Image | None = None) -> dict:
+                       canvas: Image.Image | None = None,
+                       kind: str = "furniture") -> dict:
     """Ask the VLM to rate the generated image quality against the reference canvas.
-    Returns {"ok": bool, "score": int, "reason": str} or {"ok": True} on failure."""
+    Returns {"ok": bool, "score": int, "reason": str} or {"ok": True} on failure.
+    kind names the object family in the prompt ("furniture", "ceiling fixture")."""
     try:
         content: list[dict] = [
             {"type": "text",
-             "text": _VLM_QUALITY_PROMPT.format(obj_type=obj_type.replace("_", " "))},
+             "text": _VLM_QUALITY_PROMPT.format(obj_type=obj_type.replace("_", " "),
+                                                kind=kind)},
         ]
         if canvas is not None:
             content.append({"type": "image_url",
@@ -619,7 +518,8 @@ def _vlm_quality_check(result: Image.Image, obj_type: str,
 # Seating that should be stripped of decorative throw pillows (so the pillows are
 # placed separately by the decoration stage).  Beds intentionally KEEP their
 # pillows/bedding.
-_STRIP_PILLOW_TYPES = {"sofa", "couch", "sectional", "loveseat", "daybed"}
+def _strip_pillow_type(t: str) -> bool:
+    return trait(t, "removable_pillows") and trait(t, "multi_seat")
 
 
 def _vlm_has_pillows(result: Image.Image, obj_type: str) -> bool:
@@ -706,7 +606,8 @@ def _build_prompt(obj_type: str, phrase: str,
                   vlm_description: str | None = None,
                   prompt_override: str | None = None,
                   preserve_appearance: bool = False,
-                  reconstruct: bool = False) -> str:
+                  reconstruct: bool = False,
+                  add_style: bool = True) -> str:
     """Build the generation prompt for a furniture piece.
 
     If prompt_override is provided, return it verbatim (still prefixed with
@@ -716,9 +617,14 @@ def _build_prompt(obj_type: str, phrase: str,
     If vlm_description is provided, use it to build a canvas-aware prompt
     instead of the generic type descriptor.  This ensures the inpainting
     completes *this specific object* rather than hallucinating from the type name.
+
+    add_style=False leaves out the colour/material prefix, for callers whose
+    prompt already names the look in its own words.
     """
     # Colour + material prefix
-    if colour:
+    if not add_style:
+        style_prefix = ""
+    elif colour:
         style_prefix = f"{colour}, "
     else:
         colour_m = re.match(
@@ -726,7 +632,7 @@ def _build_prompt(obj_type: str, phrase: str,
             phrase, re.IGNORECASE,
         )
         style_prefix = f"{colour_m.group(1).strip()}, " if colour_m else ""
-    if material:
+    if material and add_style:
         style_prefix = f"{material}, {style_prefix}"
 
     if prompt_override:
@@ -737,7 +643,7 @@ def _build_prompt(obj_type: str, phrase: str,
         # furniture and is cut off at the frame edges (SAM failed).  Do NOT clone it —
         # reconstruct one complete standalone object from text.
         _t = obj_type.replace("_", " ")
-        _desc = _RECONSTRUCT_DESCRIPTOR.get(obj_type, f"a complete, standard-form {_t}")
+        _desc = f"a complete, standard-form {_t} with all of its parts"
         return (
             f"{style_prefix}The reference image is a PARTIAL, occluded crop that is cut off "
             f"at the edges and also contains OTHER furniture. RECONSTRUCT a single COMPLETE, "
@@ -755,7 +661,8 @@ def _build_prompt(obj_type: str, phrase: str,
         # duvet, sheets) is PART of the bed, not clutter on top — stripping
         # "blankets" leaves only the frame. Only loose decorative pillows should
         # be removed.
-        if obj_type == "bed" and os.environ.get("SCENEWEAVE_KEEP_BED_PILLOWS"):
+        _is_bed = trait(obj_type, "bed")
+        if _is_bed and os.environ.get("SCENEWEAVE_KEEP_BED_PILLOWS"):
             # Flag to keep the bed's pillows (no removal) — reproduce the bed
             # exactly as shown, pillows included.
             removal_clause = (
@@ -766,7 +673,7 @@ def _build_prompt(obj_type: str, phrase: str,
                 "or recolour any pillows. Only clear unrelated clutter (books, "
                 "trays, cups, clothing). The bed should look made and complete."
             )
-        elif obj_type == "bed":
+        elif _is_bed:
             removal_clause = (
                 "KEEP all of the bed's pillows, bedding, duvet/comforter, blanket, "
                 "quilt, sheets, headboard, footboard, and frame exactly as shown — "
@@ -774,7 +681,7 @@ def _build_prompt(obj_type: str, phrase: str,
                 "background and surrounding furniture. The bed should look made and "
                 "complete WITH its pillows."
             )
-        elif obj_type in ("sofa", "sectional", "couch", "loveseat", "armchair", "chair"):
+        elif trait(obj_type, "seating"):
             # Reproduce the seating EXACTLY as shown — keep its own seat/back
             # cushions and any pillows that are ALREADY present, in their exact
             # original colours (accent pillows are often a different colour; do
@@ -828,7 +735,7 @@ def _build_prompt(obj_type: str, phrase: str,
         )
 
     # Fallback: type-based descriptor
-    descriptor = _TYPE_DESCRIPTOR.get(obj_type, _TYPE_DESCRIPTOR["other"])
+    descriptor = _type_descriptor(obj_type)
 
     occlusion_note = (
         "The object is partially hidden by other furniture — infer the full shape from "
@@ -864,7 +771,7 @@ def _call_edit(canvas: Image.Image | None, obj_type: str, phrase: str,
       retry if score <= 2 (unrecognizable / wrong shape) — boost CFG so the
         text prompt drives the correct structure
     """
-    neg = _TYPE_NEG.get(obj_type, _GLOBAL_NEG)
+    neg = _type_neg(obj_type)
     # Suppress glossy reflections/glaze — a specular sheen on the inpaint makes the
     # 3D-gen texture come out mis-coloured (e.g. a wood coffee table turning purple).
     neg += (", glossy, glossy finish, specular highlight, glare, reflection, "
@@ -879,7 +786,12 @@ def _call_edit(canvas: Image.Image | None, obj_type: str, phrase: str,
     else:
         fg = _canvas_fg_fraction(canvas)
 
-    colour   = _dominant_colour(canvas)
+    # Read the colour off the SAM cut-out, not the hybrid reference: the hybrid
+    # keeps a dilated band of crop pixels around the mask (so items resting on
+    # the object stay in its silhouette), and those vases/books/floor pixels
+    # then name the object's colour -- a dark walnut table came out as
+    # "dark brown and rose".
+    colour   = _dominant_colour(masked_canvas if masked_canvas is not None else canvas)
     material = _detect_material(obj_type, colour)
     if colour or material:
         print(f"  detected colour: {colour}  material: {material}")
@@ -893,7 +805,7 @@ def _call_edit(canvas: Image.Image | None, obj_type: str, phrase: str,
     if _short:
         vlm_desc = None
         # Heavily occluded pieces: the pixel colour average is mostly the
-        # occluders (office8's brass drum side table read as "dark brown and
+        # occluders (a brass drum side table read as "dark brown and
         # cream" off the chair legs and books → a wooden stool).  Ask the VLM
         # what the target actually is, and let that replace the pixel colour.
         if fg < _OCCLUDED_FG and crop is not None and not prompt_override:
@@ -910,7 +822,7 @@ def _call_edit(canvas: Image.Image | None, obj_type: str, phrase: str,
         vlm_canvas = masked_canvas if masked_canvas is not None else canvas
         vlm_desc = _vlm_describe_canvas(vlm_canvas, obj_type, crop=crop)
 
-    base_cfg = _TYPE_CFG.get(obj_type, _DEFAULT_CFG)
+    base_cfg = _type_cfg(obj_type)
     # Boost CFG when canvas is sparse so text guidance dominates over the noisy reference
     if fg < 0.20:
         boost    = 1.0 + (0.20 - fg) / 0.20
@@ -919,7 +831,7 @@ def _call_edit(canvas: Image.Image | None, obj_type: str, phrase: str,
         #
         # NOTE: this only bites on the QWEN backend.  The Gemini adapter drops
         # true_cfg_scale outright, so on a gemini run neither the cap nor the
-        # boost reaches the model.  office8's desk came back as a generic
+        # boost reaches the model.  A desk came back as a generic
         # castored twin-pedestal piece from a 7%-foreground canvas on a GEMINI
         # run, so whatever caused that, it was not this number — the fix there
         # is a denser canvas (tighter crop) and a more specific prompt, both of
@@ -953,7 +865,7 @@ def _call_edit(canvas: Image.Image | None, obj_type: str, phrase: str,
     # every cfg number computed above is dead — say so once, plainly, instead
     # of printing confident values nobody can act on.
     _backend      = (os.environ.get("SCENEWEAVE_IMG_EDIT") or "qwen").lower()
-    _cfg_is_live  = _backend not in ("gemini", "gemini-3", "google")
+    _cfg_is_live  = cfg_is_live()
     _retry_clause = ""
     if not _cfg_is_live:
         print(f"  [inpaint] backend={_backend}: true_cfg_scale is NOT sent "
@@ -996,32 +908,39 @@ def _call_edit(canvas: Image.Image | None, obj_type: str, phrase: str,
             # question.  Carry the retry intent in the PROMPT, which is one of
             # the two things this backend actually reads.
             if not _cfg_is_live:
-                _retry_clause = (
-                    " The previous attempt left part of the object missing or "
-                    "unfinished: complete every surface and edge, and keep the "
-                    "shape, colour and proportions of the reference exactly."
-                    if recognizable else
-                    " The previous attempt produced the wrong object. Look "
-                    "again at the reference and reproduce THAT specific piece — "
-                    "its real silhouette, proportions and materials — not a "
-                    "generic example of its category.")
+                _retry_clause = retry_clause(recognizable)
 
         if _short and not prompt_override and not reconstruct_mode:
             t = obj_type.replace("_", " ")
-            pre = f"{colour} {material} ".strip() + " " if (colour or material) else ""
+            # Name the look once, inside the sentence.  _build_prompt used to
+            # prepend its own "material, colour," prefix on top of this one, so
+            # the request read "wood, X, X wood Extract the ..." -- and when the
+            # VLM description was meant to REPLACE the occluder-polluted pixel
+            # colour, the pixel colour still led the prompt.
+            pre, subject = "", t
             if vlm_desc:
                 pre = (f"Target object (seen in the photo, trust this over the label): "
                        f"{vlm_desc} ")
+            elif material:
+                # No pixel colour here: the reference image carries the true
+                # colour and the prompt says to keep it, while the pixel namer
+                # reads shading as a pattern and lit pixels as the wrong hue (a
+                # grey sofa became "dark brown and rose"), and a wrong colour
+                # word pulls the edit towards it.
+                subject = f"{material} {t}"
             short_txt = (
-                f"Extract the {t} shown and amodally complete it into a single, whole "
+                f"Extract the {subject} shown and amodally complete it into a single, whole "
                 f"{t} on a plain grey background. Keep its exact shape, colour, material "
                 f"and proportions — do not redesign it. Remove everything else (other "
                 f"furniture, room, people). Fill any occluded or cut-off parts, including "
                 f"legs/base down to the floor, so nothing is cropped or floating.")
-            prompt = _build_prompt(obj_type, phrase, colour=colour, material=material,
+            prompt = _build_prompt(obj_type, phrase, add_style=False,
                                    prompt_override=(pre + short_txt + _retry_clause))
         else:
-            prompt = _build_prompt(obj_type, phrase, colour=colour, material=material,
+            # A VLM description names the object's colour from the photo; the
+            # pixel colour name (unreliable, see the short branch) is left out then.
+            prompt = _build_prompt(obj_type, phrase,
+                                   colour=("" if vlm_desc else colour), material=material,
                                    heavily_occluded=cur_occluded,
                                    vlm_description=vlm_desc,
                                    prompt_override=((prompt_override + _retry_clause)
@@ -1033,7 +952,7 @@ def _call_edit(canvas: Image.Image | None, obj_type: str, phrase: str,
                 prompt = prompt + _retry_clause
         mode   = f"{'occluded' if cur_occluded else 'clear'}-ref fg={fg:.0%}"
         _cfg_note = f"cfg={cur_cfg:.1f}" + ("" if _cfg_is_live else " [ignored]")
-        print(f"  attempt {attempt} ({mode}, {_cfg_note}): {prompt[:100]}")
+        print(f"  attempt {attempt} ({mode}, {_cfg_note}): {shorten(prompt, 220)}")
 
         payload: dict = {
             "prompt":              prompt,
@@ -1059,14 +978,14 @@ def _call_edit(canvas: Image.Image | None, obj_type: str, phrase: str,
         # keeps the decorative throw pillows.  Run focused removal edits on the
         # RESULT (strong "no throw pillows" prompt, high CFG), verifying with the
         # VLM until the seat is pillow-free.  Beds are excluded — they keep pillows.
-        if obj_type in _STRIP_PILLOW_TYPES and not reconstruct_mode:
+        if _strip_pillow_type(obj_type) and not reconstruct_mode:
             return _strip_pillows(result, obj_type, colour=colour, material=material)
 
         # VLM quality check — skip for types whose output is reliably
         # anchored by a clear canvas reference.
         skip_qc = (not reconstruct_mode) and (
             obj_type in _ALWAYS_SKIP_QC
-            or (obj_type in _SKIP_QC_IF_GOOD and fg >= _GOOD_CANVAS_FG)
+            or (_skip_qc_if_good(obj_type) and fg >= _GOOD_CANVAS_FG)
         )
         if skip_qc:
             print(f"  quality check skipped (type={obj_type}, fg={fg:.0%})")
@@ -1089,9 +1008,57 @@ def _call_edit(canvas: Image.Image | None, obj_type: str, phrase: str,
             direction = "reducing CFG (more reference)" if score >= 3 else "boosting CFG (more text)"
             print(f"  quality too low — retrying ({direction}) …")
 
-    if best_result is not None:
-        print(f"  using best result (score={best_score}) after {MAX_RETRIES + 1} attempts")
-    return best_result
+    return failed_edit_fallback(best_result, best_score,
+                                masked_canvas if masked_canvas is not None else canvas)
+
+
+def retry_clause(recognizable: bool) -> str:
+    """Prompt text that carries a retry's intent on backends that ignore cfg.
+
+    The Gemini adapter drops true_cfg_scale, so a retry that only moves cfg
+    re-sends the same request; the prompt is what that backend reads."""
+    if recognizable:
+        return (" The previous attempt left part of the object missing or "
+                "unfinished: complete every surface and edge, and keep the "
+                "shape, colour and proportions of the reference exactly.")
+    return (" The previous attempt produced the wrong object. Look "
+            "again at the reference and reproduce THAT specific piece — "
+            "its real silhouette, proportions and materials — not a "
+            "generic example of its category.")
+
+
+def cfg_is_live() -> bool:
+    """Whether true_cfg_scale reaches the image-edit model on this backend."""
+    backend = (os.environ.get("SCENEWEAVE_IMG_EDIT") or "qwen").lower()
+    return backend not in ("gemini", "gemini-3", "google")
+
+
+def failed_edit_fallback(best_result: Image.Image | None, best_score: int,
+                         cutout: Image.Image | None,
+                         obj_type: str | None = None,
+                         description: str | None = None,
+                         kind: str = "furniture",
+                         crop: Image.Image | None = None,
+                         describe=None) -> Image.Image | None:
+    """What to mesh when no edit passed the quality check.
+
+    A rejected edit is not meshed: it carries the very faults the check named
+    (background baked in, the object cut off, a look-alike), and the mesh
+    generator models them -- a cluttered table edit became a solid block.  Mesh
+    the clean cut-out of the photo instead: it may be incomplete, but what it
+    shows is the real object.
+    obj_type, description, kind, crop and describe are accepted for older
+    callers and ignored.
+    SCENEWEAVE_FAILED_EDIT=best restores the old use-the-best-rejected-edit."""
+    if os.environ.get("SCENEWEAVE_FAILED_EDIT", "cutout").lower() == "best":
+        if best_result is not None:
+            print(f"  using best result (score={best_score}) after {MAX_RETRIES + 1} attempts")
+        return best_result
+    if cutout is not None:
+        print(f"  no edit passed the quality check (best score={best_score}) — "
+              f"using the clean cut-out instead of a rejected edit")
+        return cutout
+    return None
 
 
 _VLM_INDOOR_CHECK_PROMPT = """\
@@ -1143,14 +1110,114 @@ def _vlm_is_indoor_object(crop_path: Path, obj_type: str) -> bool:
     return True  # fail-open: assume indoor if VLM is unavailable
 
 
+def load_mask(path) -> np.ndarray:
+    """Boolean mask from a pipeline mask file.
+
+    The unified segmentation saves masks as RGBA cut-outs (the object's own
+    pixels, alpha = mask).  Read as grey levels those keep only the object's
+    BRIGHT pixels -- a dark bottle's mask came out nearly empty -- so alpha
+    decides whenever the file has one; plain L masks use > 127 as before."""
+    im = Image.open(path)
+    if im.mode in ("RGBA", "LA", "PA") or (im.mode == "P" and "transparency" in im.info):
+        return np.array(im.convert("RGBA"))[:, :, 3] > 0
+    return np.array(im.convert("L")) > 127
+
+
+def resting_decorations(output_dir, seg: dict) -> list[dict]:
+    """The decorations the segmentation found resting on furniture segment `seg`
+    that are separate objects (not stays_with_support), each as
+    {"name": phrase, "mask_path": Path | None}.
+
+    The decoration stage places each of these as an object of its own, so the
+    furniture edit must show the piece without them; one left in the
+    furniture's reference is meshed into it AND placed again on top of it (a
+    bathtub came back with its tray, bottles and bath-bomb plate baked in, and
+    the separate copies then floated beside it).  Soft textiles on a seat or
+    bed are merged into the seat by the segmentation and are never here.
+
+    Empty when the decorations were not segmented yet (older per-level runs)
+    or the file can't be read."""
+    p = Path(output_dir) / "decorations" / "segment_results.json"
+    try:
+        data = json.loads(p.read_text())
+    except FileNotFoundError:
+        return []
+    except Exception as e:
+        print(f"  [resting] could not read {p}: {e}")
+        return []
+    idx, ftype = seg.get("index"), seg.get("type")
+    out = []
+    for d in data.get("segments", []) or []:
+        if idx is None or d.get("furniture_index") != idx:
+            continue
+        # furniture_index is the furniture list's index; a support type that
+        # disagrees means the two lists were written by different runs.
+        if d.get("furniture_type") and ftype and d["furniture_type"] != ftype:
+            continue
+        name = (d.get("phrase") or d.get("object_description") or "").strip()
+        if not name or stays_with_support(name, ftype):
+            continue
+        mf = d.get("mask_file")
+        mp = (p.parent / "segmented" / mf) if mf else None
+        out.append({"name": name, "mask_path": mp if (mp and mp.exists()) else None})
+    return out
+
+
+def resting_mask(items: list[dict], shape=None) -> np.ndarray | None:
+    """Union of the items' full-image masks (None when none can be read)."""
+    union = None
+    for it in items or []:
+        mp = it.get("mask_path")
+        if not mp:
+            continue
+        try:
+            m = load_mask(mp)
+        except Exception as e:
+            print(f"  [resting] mask {mp} unreadable: {e}")
+            continue
+        if shape is not None and m.shape != tuple(shape):
+            continue
+        union = m if union is None else (union | m) if union.shape == m.shape else union
+    return union
+
+
+def _exclusion_in_crop(exclude_mask: np.ndarray | None, box_px, size,
+                       own_mask_crop: np.ndarray | None = None) -> np.ndarray | None:
+    """exclude_mask cut to the furniture's bbox crop and resized to the crop
+    image (w, h).  Grown a few pixels to take the items' anti-aliased rims and
+    contact shadows too, but never into the furniture's own SAM pixels."""
+    if exclude_mask is None or not box_px:
+        return None
+    from scipy.ndimage import binary_dilation
+    x1, y1, x2, y2 = (int(v) for v in box_px)
+    e = exclude_mask[y1:y2, x1:x2]
+    if not e.any():
+        return None
+    cw, ch = size
+    if e.shape[:2] != (ch, cw):
+        e = np.array(Image.fromarray(e.astype(np.uint8) * 255).resize((cw, ch), Image.NEAREST)) > 127
+    e = binary_dilation(e, structure=np.ones((5, 5), dtype=bool))
+    if own_mask_crop is not None and own_mask_crop.shape == e.shape:
+        e &= ~own_mask_crop
+    return e
+
+
 def _build_hybrid_ref(seg: dict, seg_dir: Path,
                       crop_img: Image.Image | None,
-                      masked_canvas: Image.Image | None) -> Image.Image | None:
+                      masked_canvas: Image.Image | None,
+                      exclude_mask: np.ndarray | None = None) -> Image.Image | None:
     """Build a hybrid reference image for the edit model.
 
     Takes the raw crop and greys out pixels far from the SAM mask, keeping the
-    object's full shape (including items sitting on it) while removing other
-    furniture that would be reproduced by the edit model.
+    object's full shape while removing other furniture that would be
+    reproduced by the edit model.
+
+    exclude_mask (full-image bool, see resting_decorations/resting_mask): the
+    pixels of separately placed items resting on the object.  The mask is
+    dilated to recover the object's rim, and that dilation used to paste the
+    items straight back in from the crop (a bathtub's 31-px band re-added its
+    tray and bottles that SAM had cut out); these pixels are greyed out after
+    the dilation so the edit fills them with the object's own surface.
 
     Falls back to masked_canvas or crop if mask isn't available.
     """
@@ -1162,7 +1229,7 @@ def _build_hybrid_ref(seg: dict, seg_dir: Path,
             and (seg_dir / mask_file).exists()):
         try:
             from scipy.ndimage import binary_dilation, label
-            full_mask = np.array(Image.open(seg_dir / mask_file).convert("L"))
+            full_mask = load_mask(seg_dir / mask_file).astype(np.uint8) * 255
             x1, y1, x2, y2 = box_px
             # Crop mask to same bbox as the crop image
             mask_crop = full_mask[y1:y2, x1:x2]
@@ -1171,15 +1238,18 @@ def _build_hybrid_ref(seg: dict, seg_dir: Path,
             if mask_crop.shape[:2] != (ch, cw):
                 mask_crop = np.array(
                     Image.fromarray(mask_crop).resize((cw, ch), Image.NEAREST))
-            # Dilate mask to include items sitting on/near the object
+            # Dilate the mask to recover the object's rim where SAM undercut it
             struct = np.ones((31, 31), dtype=bool)
             dilated = binary_dilation(mask_crop > 127, structure=struct)
+            if exclude_mask is not None and exclude_mask.shape != full_mask.shape:
+                exclude_mask = None
+            excl = _exclusion_in_crop(exclude_mask, box_px, (cw, ch), mask_crop > 127)
 
             # ── Coherence guard ──────────────────────────────────────────
             # The hybrid is only a useful reference if it still LOOKS like one
             # object.  When the SAM mask comes back fragmentary, intersecting
             # it with the crop yields a scatter of disconnected shards, and
-            # dilation then drags in whatever sits nearby — in office8 the
+            # dilation then drags in whatever sits nearby — in one case a
             # desk's reference was 13 blobs covering 7.4% of the frame, the
             # largest only 25.7% of the foreground, and two of the shards were
             # the OFFICE CHAIR'S CHROME CASTERS.  The edit model reproduced
@@ -1212,8 +1282,14 @@ def _build_hybrid_ref(seg: dict, seg_dir: Path,
                 # Composite: object pixels from crop, grey elsewhere
                 crop_arr = np.array(crop_img)
                 grey = np.full_like(crop_arr, 185)
-                hybrid = np.where(dilated[:, :, np.newaxis], crop_arr, grey)
-                print(f"  using hybrid reference (crop + dilated mask) "
+                # The coherence guard above judges the furniture's own mask;
+                # cutting the resting items out afterwards may split it
+                # (a tray across a tub), which is the intended grey "fill me".
+                keep = dilated if excl is None else (dilated & ~excl)
+                hybrid = np.where(keep[:, :, np.newaxis], crop_arr, grey)
+                _cut = "" if excl is None else \
+                    f" minus resting items ({float((dilated & excl).mean()):.0%} of the crop)"
+                print(f"  using hybrid reference (crop + dilated mask{_cut}) "
                       f"[fill={_fill:.0%} blob={_largest:.0%}]")
                 return Image.fromarray(hybrid)
         except Exception as e:
@@ -1225,6 +1301,11 @@ def _build_hybrid_ref(seg: dict, seg_dir: Path,
         return masked_canvas
     if crop_img is not None:
         print(f"  using crop as reference (no canvas/mask)")
+        excl = _exclusion_in_crop(exclude_mask, box_px, crop_img.size)
+        if excl is not None:
+            arr = np.array(crop_img.convert("RGB"))
+            arr[excl] = 185
+            return Image.fromarray(arr)
         return crop_img
     return None
 
@@ -1322,7 +1403,7 @@ def run(output_dir: str | Path,
         # raw canvas into a thin panel and mis-places. Bypass when a scene's
         # cabinetry keeps getting dropped.
         if crop_file and (seg_dir / crop_file).exists() and not seg.get("indoor_verified") \
-                and obj_type != "fireplace" \
+                and not trait(obj_type, "built_in") \
                 and os.environ.get("SCENEWEAVE_NO_INDOOR_CHECK") != "1" \
                 and not __import__("scene_mode").is_outdoor():   # outdoors everything is "outside"
             if not _vlm_is_indoor_object(seg_dir / crop_file, obj_type):
@@ -1337,6 +1418,14 @@ def run(output_dir: str | Path,
             print(f"  reusing existing {out_name}")
             seg["inpaint_file"] = out_name
             continue
+
+        # Items resting on it that the decoration stage places separately:
+        # greyed out of its edit reference (see _build_hybrid_ref).
+        resting = resting_decorations(output_dir, seg)
+        resting_names = list(dict.fromkeys(r["name"] for r in resting))
+        if resting_names:
+            print(f"  [resting] {len(resting_names)} separate item(s) on it, left out "
+                  f"of its edit: {', '.join(resting_names)}")
 
         if sam_failed:
             canvas = None
@@ -1357,9 +1446,10 @@ def run(output_dir: str | Path,
             # Build a hybrid reference: crop with non-target areas greyed out.
             # This preserves the object's full shape from the crop (including
             # parts the SAM mask missed) while removing other furniture.
-            # The mask is dilated so items ON the object (books, etc.) are
-            # included in the silhouette — the prompt handles their removal.
-            canvas = _build_hybrid_ref(seg, seg_dir, crop_img, masked_canvas)
+            # The mask is dilated to recover the object's rim; the separately
+            # placed items resting on it are greyed out again after that.
+            canvas = _build_hybrid_ref(seg, seg_dir, crop_img, masked_canvas,
+                                       exclude_mask=resting_mask(resting))
             if canvas is None:
                 print("  no reference found — skipping.")
                 continue
@@ -1368,13 +1458,13 @@ def run(output_dir: str | Path,
 
         prompt_override = seg.get("inpaint_prompt_override")
         if prompt_override:
-            print(f"  using inpaint_prompt_override: {prompt_override[:100]}…")
+            print(f"  using inpaint_prompt_override: {shorten(prompt_override, 220)}")
 
         result = _call_edit(canvas, obj_type, phrase,
                             crop=crop_img, masked_canvas=masked_canvas,
                             prompt_override=prompt_override,
                             reconstruct_mode=((has_bbox_fallback
-                                               and obj_type in _RECONSTRUCT_TYPES)
+                                               and _reconstruct_type(obj_type))
                                               # Hunyuan could not mesh the crop:
                                               # text-driven (cfg >= 7) reconstruction
                                               or bool(seg.get("inpaint_text_driven"))))
@@ -1383,10 +1473,10 @@ def run(output_dir: str | Path,
             print("  edit failed — skipping.")
             continue
 
-        # Flat objects (carpet / rug): enforce a clear grey border so the
+        # Flat floor coverings: enforce a clear grey border so the
         # downstream SAM re-segmentation pass can tell where the object ends.
         # The edit model routinely ignores "leave margin" instructions.
-        if obj_type in {"carpet", "rug"}:
+        if trait(obj_type, "floor_covering"):
             result = _enforce_grey_border(result, margin_frac=0.10)
             print(f"  enforced ≥10 % grey border (for segmentation)")
 
@@ -1399,8 +1489,7 @@ def run(output_dir: str | Path,
     # sliver (tiny flat mask) → a useless 3D-gen reference.  When a matching full
     # side table exists (the symmetric bed pair), reuse its inpaint, mirrored, for
     # the occluded one.  See memory feedback_occluded_sidetable_borrow.
-    _ST_TYPES = {"side_table", "nightstand", "end_table", "bedside_table"}
-    _sts = [s for s in segments if s.get("type") in _ST_TYPES
+    _sts = [s for s in segments if trait(s.get("type", ""), "small_side_table")
             and s.get("box_px") and s.get("inpaint_file")]
     if len(_sts) >= 2:
         _ba = lambda s: max(1, (s["box_px"][2] - s["box_px"][0]) *

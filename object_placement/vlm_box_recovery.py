@@ -3,14 +3,13 @@ VLM to LOCALISE them and feeding its boxes to the existing SAM2 stage.
 
 WHY THIS EXISTS.  LocateAnything grounds a fixed list of type names; a type it
 cannot localise verbatim yields ``<box>None</box>`` and lands in ``absent`` with
-no trace.  Two scenes in the July set lost everything that way — living_room8
-and pexels_12881062 both came back ``located 0; absent [window, door, curtain,
+no trace.  A scene can lose everything that way — coming back ``located 0; absent [window, door, curtain,
 painting, ...]`` for rooms containing an obvious window and a wall-sized
 painting.  Downstream, no window meant no light source, which meant Blender
 rendered with ``lights: []`` and shipped a black image.
 
 The VLM can see those objects perfectly well.  Asked to list the furniture in
-elegant's reference photo it volunteered "Round side table in foreground with
+one reference photo it volunteered "Round side table in foreground with
 lamp — not against a wall", an object the detector never found.  So the
 localisation signal already exists upstream of the model that is missing it.
 
@@ -143,6 +142,14 @@ def _call_json(content: list, max_tokens: int = 1500) -> dict | None:
         return None
 
 
+# A box with every coordinate <= 1000 is read as the 0-1000 grid only when the
+# image is clearly larger than the grid.  For an image of about 1000 px a
+# correct PIXEL answer also stays <= 1000, and reading it as the grid stretched
+# every box by w/1000 (2.4 % on a 1024-px photo: a lamp box moved 21 px right),
+# while a true grid answer read as pixels would be off by the same few percent.
+GRID_1000_MIN_SIDE = 1500
+
+
 def _sane_box(b, w: int, h: int, *, min_frac: float = 0.0006,
               max_frac: float = 0.85) -> list[int] | None:
     """Clamp to the image and reject degenerate / absurd boxes.
@@ -158,7 +165,7 @@ def _sane_box(b, w: int, h: int, *, min_frac: float = 0.0006,
     if max(x0, y0, x1, y1) <= 1.0:
         x0, x1 = x0 * w, x1 * w
         y0, y1 = y0 * h, y1 * h
-    elif max(x0, y0, x1, y1) <= 1000 and max(w, h) > 1000:
+    elif max(x0, y0, x1, y1) <= 1000 and max(w, h) >= GRID_1000_MIN_SIDE:
         x0, x1 = x0 / 1000.0 * w, x1 / 1000.0 * w
         y0, y1 = y0 / 1000.0 * h, y1 / 1000.0 * h
     if x1 < x0:

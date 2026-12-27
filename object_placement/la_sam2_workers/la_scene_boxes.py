@@ -53,6 +53,7 @@ _spec = _ilu.spec_from_file_location(
     "_hr_la_emit_boxes", os.path.join(os.path.dirname(os.path.abspath(__file__)), "la_emit_boxes.py"))
 _E = _ilu.module_from_spec(_spec); _spec.loader.exec_module(_E)
 _tile_pass, _dedup_groups, _base_overlap, _iou = _E._tile_pass, _E._dedup_groups, _E._base_overlap, _E._iou
+from object_placement.object_traits import any_trait, prefetch, stays_with_support, trait  # noqa: E402  (repo root put on sys.path by la_pipeline_segment)
 
 LEVELS = ("wall_mounted", "ceiling", "furniture", "decoration")
 
@@ -62,7 +63,7 @@ _DECOR_TYPES = ["monitor", "laptop", "table lamp", "books", "pillow", "vase",
                 "basket", "bottle", "box", "sculpture"]
 _STRUCTURAL = {"wall", "walls", "ceiling", "floor", "room"}
 
-# Outdoor mode (12-18; set by segmentation_la_sam2.run_scene from scene_mode): no
+# Outdoor mode (set by segmentation_la_sam2.run_scene from scene_mode): no
 # walls or ceiling — everything stands on the ground ("furniture") or rests on
 # something that does ("decoration").
 OUTDOOR = os.environ.get("SCENEWEAVE_SCENE_OUTDOOR") == "1"
@@ -71,11 +72,24 @@ _OUTDOOR_TYPES = ["car", "truck", "van", "bus", "motorcycle", "bicycle", "tree",
                   "sign", "bollard", "trash bin", "planter", "fence", "barrier",
                   "traffic cone", "fountain", "statue", "umbrella", "table", "chair",
                   "building"]
-_OUTDOOR_STRUCTURAL = {"sky", "road", "ground", "pavement", "sidewalk", "parking lot",
-                       "asphalt", "street"}
-# buildings are their own "background" level: one facade each, built at its measured
-# depth and textured from the photo (main.py outdoor_backdrop stage)
-_BG_RE = re.compile(r"building|facade|house|tower|apartment|storefront|shopfront|church|hotel|office block")
+
+
+def _is_surroundings(label) -> bool:
+    """Outdoor: the sky or a ground surface (road, pavement, lawn ...) is the
+    scene's surroundings, not an object to detect -- decided by the label's
+    `scene_surface` trait, so any name for the ground works.  Indoor scenes keep
+    their own fixed room-structure words (_STRUCTURAL) and never ask this."""
+    return OUTDOOR and trait(str(label).lower().strip(), "scene_surface")
+
+
+def _is_building(label) -> bool:
+    """Outdoor: buildings are their own "background" level -- one facade each,
+    built at its measured depth and textured from the photo (main.py
+    outdoor_backdrop stage).  Decided by the label's `building` trait, so a
+    "bakery", "garage" or "town hall" is a building too.  Never true indoors."""
+    return OUTDOOR and trait(str(label).lower().strip(), "building")
+
+
 if OUTDOOR:
     LEVELS = LEVELS + ("background",)
 
@@ -192,17 +206,16 @@ def _level_of(label, inv_levels):
     """Prior level of a detector label: inventory first, then the base lists."""
     low = label.lower().strip()
     if OUTDOOR:
-        if _BG_RE.search(low):
+        if _is_building(low):
             return "background"
         return "decoration" if inv_levels.get(low) == "decoration" else "furniture"
     if low in inv_levels:
         return inv_levels[low]
-    if low in [t.lower() for t in _CEIL_TYPES] or "ceiling" in low or "pendant" in low \
-            or "chandelier" in low:
+    if trait(low, "ceiling_mounted"):
         return "ceiling"
-    if low in [t.lower() for t in L._WALL_TYPES]:
+    if any_trait(low, "wall_mounted", "wall_opening", "flat_on_wall", "window_covering"):
         return "wall_mounted"
-    if low in [t.lower() for t in L._FURN_TYPES]:
+    if any_trait(low, "floor_furniture", "floor_covering"):
         return "furniture"
     return "decoration"
 
@@ -248,10 +261,13 @@ def main():
                                                      img, 2000) or [])
     if OUTDOOR:
         print("[scene-boxes] OUTDOOR scene: ground objects only (no wall / ceiling levels)")
+        # one VLM call for the traits of every name used below (building / surroundings)
+        prefetch(list(_OUTDOOR_TYPES) + [str(it.get("name", "")) for it in inventory
+                                         if isinstance(it, dict)])
         for it in inventory:
             if isinstance(it, dict) and it.get("level") in ("wall_mounted", "ceiling"):
                 it["level"] = "furniture"
-            if isinstance(it, dict) and _BG_RE.search(str(it.get("name", "")).lower()):
+            if isinstance(it, dict) and _is_building(it.get("name", "")):
                 it["level"] = "background"
     inventory = [it for it in inventory if isinstance(it, dict) and it.get("name")
                  and it.get("level") in LEVELS]
@@ -265,10 +281,10 @@ def main():
     vocab, seen = [], set()
     _base = (_OUTDOOR_TYPES if OUTDOOR else
              list(L._WALL_TYPES) + list(L._FURN_TYPES) + _CEIL_TYPES + _DECOR_TYPES)
-    _struct = (_STRUCTURAL | _OUTDOOR_STRUCTURAL) if OUTDOOR else _STRUCTURAL
     for t in (_base + [str(it["name"]) for it in inventory]):
         tl = t.lower().strip()
-        if tl and tl not in seen and tl not in _struct and len(tl) <= 30:
+        if tl and tl not in seen and tl not in _STRUCTURAL and not _is_surroundings(tl) \
+                and len(tl) <= 30:
             seen.add(tl); vocab.append(tl)
     worker = L.LocateAnythingWorker(args.model, device=args.device)
     boxes, absent = [], []
@@ -284,7 +300,7 @@ def main():
         print(f"[scene-boxes] detect group {g0 // _G}: {len(b)} boxes  ({grp})")
     # Re-ask, one at a time, every type the detector skipped silently (neither a box
     # nor an explicit "absent").  With a long list LocateAnything answers only some
-    # types: the Mathes living room's rug ("carpet"/"rug" were in the list) came back
+    # types: a rug ("carpet"/"rug" were in the list) could come back
     # with no box and no absent, and the rug was lost; the desk lost its bookcase the
     # same way.  A single-type query is cheap and grounds far more reliably.
     if os.environ.get("SCENEWEAVE_LA_REQUERY", "1") == "1":
@@ -294,7 +310,7 @@ def main():
         _answered = _boxed | {_n(a_) for a_ in absent}
         _miss = [t for t in vocab if _n(t) not in _answered]
         # An item the VLM inventory SAW but the grouped query called "absent" is a
-        # detector miss, not an absence: the Mathes living room's rug was listed
+        # detector miss, not an absence: e.g. a rug that was listed
         # by the inventory and came back absent.  Re-ask it alone, with synonyms.
         _SYNS = {"rug": ["carpet", "area rug"], "carpet": ["rug"], "curtain": ["drape"],
                  "tv": ["television"], "plant": ["potted plant"]}
@@ -322,7 +338,7 @@ def main():
         print(f"[scene-boxes] re-asked {len(_miss)} silently skipped types → {_got} more boxes")
     # ── 2b. inventory items the detector never boxed: let the VLM draw the box ──
     # LocateAnything sometimes cannot ground a large floor-covering object at all
-    # (the Mathes living room's rug: no box for "rug", "carpet" or "area rug" while
+    # (e.g. a rug: no box for "rug", "carpet" or "area rug" while
     # the inventory lists it).  The VLM that listed it gives its box; SAM2 refines.
     if not args.no_verify and os.environ.get("SCENEWEAVE_INV_VLM_BOX", "1") == "1":
         def _nn(x):
@@ -395,6 +411,7 @@ def main():
                 bb["label"] = t; bb["_hint"] = True
             boxes += got
             print(f"[scene-boxes] missing-hint {t!r} ({lvl}): {len(got)} box(es) {[bb['box_px'] for bb in got]}")
+    prefetch(list(vocab) + [b["label"] for b in boxes])    # one VLM call for every label's traits
     furn_vocab = [t for t in vocab if _level_of(t, inv_levels) == "furniture"]
     if os.environ.get("SCENEWEAVE_LA_TILES", "1") == "1" and furn_vocab:
         # tile pass works on furniture boxes only; keep the other levels aside
@@ -410,8 +427,8 @@ def main():
         frac = (x2 - x1) * (y2 - y1) / float(max(w * h, 1))
         if not lab or "<" in lab or not re.search(r"[a-z]{3}", lab) or lab in _STRUCTURAL:
             continue
-        if frac > 0.6 and lab not in ("rug", "carpet", "bed", "sofa") \
-                and not (OUTDOOR and _BG_RE.search(lab)):
+        if frac > 0.6 and not any_trait(lab, "floor_covering", "bed", "multi_seat") \
+                and not _is_building(lab):
             print(f"   drop oversize {lab!r} ({frac:.0%} of frame)"); continue
         kept.append(b)
     boxes = kept
@@ -436,6 +453,8 @@ def main():
                             _draw_numbered(img, boxes, part), 2500) or []
             got = {int(r["i"]): r for r in res if isinstance(r, dict) and "i" in r
                    and str(r["i"]).lstrip("-").isdigit()}
+            if OUTDOOR:   # one trait call for the classifier's new names (building test below)
+                prefetch([str(r["name"]).lower().strip() for r in got.values() if r.get("name")])
             for i in part:
                 r = got.get(i)
                 if r is None:
@@ -447,7 +466,7 @@ def main():
                     boxes[i]["level"] = r["level"]
                 if OUTDOOR and boxes[i]["level"] in ("wall_mounted", "ceiling"):
                     boxes[i]["level"] = "furniture"
-                if OUTDOOR and _BG_RE.search(boxes[i]["label"]):
+                if _is_building(boxes[i]["label"]):
                     boxes[i]["level"] = "background"
     for b in boxes:
         print(f"   {b['label']:22s} {b['level']:13s} {b['verdict']:10s} "
@@ -455,18 +474,18 @@ def main():
     boxes = [b for b in boxes if b["verdict"] != "NO" or b.get("_hint")]
 
     # ── 4a. pillows / cushions / throws on a sofa, bed or chair are part of it ──
-    # (user 12-18: easier to make them part of the furniture than separate objects;
+    # (easier to make them part of the furniture than separate objects;
     # dropping their boxes lets the seat's SAM2 mask keep those pixels)
-    _SOFT = re.compile(r"\b(pillow|cushion|throw|blanket|bolster)s?\b")
-    _SEAT = re.compile(r"\b(sofa|couch|loveseat|sectional|bed|armchair|chair|bench|daybed|ottoman)\b")
     def _inside(a, b):
         ix = max(0, min(a[2], b[2]) - max(a[0], b[0])); iy = max(0, min(a[3], b[3]) - max(a[1], b[1]))
         return ix * iy / max(1, (a[2] - a[0]) * (a[3] - a[1]))
     _drop = set()
     for i, b in enumerate(boxes):
-        if _SOFT.search(b["label"].lower()):
+        # same rule as sam2_scene._merge_into_seat and the furniture edit's
+        # reference masking (object_traits.stays_with_support)
+        if trait(b["label"], "soft_textile"):
             for j, c in enumerate(boxes):
-                if j != i and _SEAT.search(c["label"].lower()) and _inside(b["box_px"], c["box_px"]) > 0.6:
+                if j != i and stays_with_support(b["label"], c["label"]) and _inside(b["box_px"], c["box_px"]) > 0.6:
                     _drop.add(i); print(f"   {b['label']!r} is part of {c['label']!r} — merged"); break
     boxes = [b for i, b in enumerate(boxes) if i not in _drop]
 
@@ -481,8 +500,10 @@ def main():
             lj = boxes[j]["label"]
             if j == i or _area(boxes[j]["box_px"]) < big_ratio * _area(bi):
                 continue
-            if any(t in lj for t in ("rug", "carpet", "mat", "bathtub", "bed", "sofa", "couch")):
-                continue                      # things stand ON a rug / in front of a sofa
+            if any_trait(lj, "floor_covering", "bed", "multi_seat", "open_vessel"):
+                # things stand ON a rug, in front of a sofa or bed, or in/beside a
+                # tub-like fixture: their boxes overlap its box without resting on top
+                continue
             if bi[3] > 0.9 * h:
                 break                         # reaches the bottom of the frame: on the floor
             if _base_overlap(bi, boxes[j]["box_px"]) >= 0.5 and bi[3] < boxes[j]["box_px"][3] - 0.1 * (boxes[j]["box_px"][3] - boxes[j]["box_px"][1]):
@@ -519,7 +540,7 @@ def main():
         else:
             b["support"] = best
     # No decoration budget by default: every visible object the scene holds is kept
-    # (a 12-item cap dropped both drink cans and three plants from the Mathes living
+    # (a 12-item cap dropped both drink cans and three plants from one living
     # room).  SCENEWEAVE_DECO_MAX=N > 0 still bounds meshing cost when wanted.
     _MAX = int(os.environ.get("SCENEWEAVE_DECO_MAX", "0")) or 10 ** 9
     decos = sorted([i for i, b in enumerate(boxes) if b["level"] == "decoration"],
@@ -537,9 +558,9 @@ def main():
         lvl = b["level"]
         typ = _ceil_type(b["label"]) if lvl == "ceiling" else L._canon_type(b["label"])
         # floor coverings: the furniture stage recognises only the exact types
-        # "rug"/"carpet" (flat carpet path); "area rug" was meshed as a thin slab and
-        # hung on the back wall as a wall object
-        if lvl == "furniture" and re.search(r"\b(rug|carpet|floor mat|doormat)\b", b["label"].lower()):
+        # "rug"/"carpet" (flat carpet path); any other name was meshed as a thin
+        # slab and hung on the back wall as a wall object
+        if lvl == "furniture" and trait(b["label"], "floor_covering"):
             typ = "rug"
         out_boxes.append({"index": remap[old], "label": b["label"], "type": typ,
                           "level": lvl, "box_px": [int(v) for v in b["box_px"]],

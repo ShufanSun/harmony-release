@@ -42,8 +42,7 @@ VLM_API_URL = "http://localhost:8080/v1/chat/completions"
 
 # Route VLM chat through the shared backend router (Qwen local / gpt-5.5 NVIDIA).
 from object_placement.vlm_backend import vlm_post as _vlm_post
-
-_SKIP_TYPES = {"carpet", "rug"}
+from object_placement.object_traits import any_trait, trait
 
 # ── Render-resolution cap ───────────────────────────────────────────────────────
 # A native camera (e.g. 6067×3467 = 21 MP) OOMs the offscreen renderer (it
@@ -286,34 +285,41 @@ def _reorder_placement(
         print("[ablation] SHUFFLE_ORDER: furniture placed in random order (no depth-first traversal)")
 
     # Topological fix-up for dependencies — preserve the primary sort order
-    # but defer any entry whose anchor hasn't been placed yet.
+    # but defer any entry whose anchor hasn't been placed yet.  On a cycle the
+    # side relations (in front of, behind, facing) give way first, then one
+    # entry at a time is released in sort order: what an object stands on is
+    # placed before it unless the supports themselves form a cycle.
+    def _deps(e: dict, keys) -> list[int]:
+        out = []
+        for key in keys:
+            v = e.get(key)
+            if v is not None:
+                try:
+                    out.append(int(v))
+                except (TypeError, ValueError):
+                    pass
+        return out
+
+    _all = ("on_top_of", "in_front_of", "behind", "facing_toward")
     pending = list(sorted_entries)
     placed: set[int] = set()
     final: list[dict] = []
-    safety = len(pending) * 2 + 1
-    while pending and safety > 0:
-        safety -= 1
-        progressed = False
-        for i, e in enumerate(pending):
-            deps: list[int] = []
-            for key in ("on_top_of", "in_front_of", "behind", "facing_toward"):
-                v = e.get(key)
-                if v is not None:
-                    try:
-                        deps.append(int(v))
-                    except (TypeError, ValueError):
-                        pass
-            if all(d in placed for d in deps if d in depth_map):
-                final.append(e)
-                placed.add(int(e["index"]))
-                pending.pop(i)
-                progressed = True
+    while pending:
+        pick = None
+        for keys in (_all, ("on_top_of",), ()):
+            pick = next((e for e in pending
+                         if all(d in placed for d in _deps(e, keys) if d in depth_map)), None)
+            if pick is not None:
+                if keys is not _all:
+                    print(f"[placement] dependency cycle — placing {pick.get('index')} "
+                          f"before {'its side relations' if keys else 'its support'}")
                 break
-        if not progressed:
-            # Cycle / dangling dep — flush the remainder in primary-sort order.
-            print(f"[placement] dependency cycle detected — flushing {len(pending)} entries in sort order")
-            final.extend(pending)
-            break
+        pending.remove(pick)
+        final.append(pick)
+        try:
+            placed.add(int(pick["index"]))
+        except (KeyError, TypeError, ValueError):
+            pass
 
     return final
 
@@ -741,10 +747,6 @@ def _footprint_strongly_parallel_to_back(
     return parallel and in_back
 
 
-_SEATING_TYPES_SIDE = {"sofa", "couch", "loveseat", "sectional", "armchair",
-                       "chair", "chaise_lounge", "bench"}
-
-
 def _seating_side_wall_from_edge(seg: dict, cam: dict, obj_type: str):
     """Detect a SIDE-wall (left/right) seating piece under a near-head-on camera.
 
@@ -756,7 +758,8 @@ def _seating_side_wall_from_edge(seg: dict, cam: dict, obj_type: str):
     fills the frame), so use this bbox aspect+edge cue.  Returns 'left'/'right'
     or None.
     """
-    if obj_type.lower().replace("-", "_") not in _SEATING_TYPES_SIDE:
+    # seating that has a front (not a stool/pouf)
+    if not trait(obj_type, "seating") or trait(obj_type, "no_clear_front"):
         return None
     box = seg.get("box_px")
     W = float(cam.get("width_px", 0) or 0)
@@ -1066,7 +1069,7 @@ def _vlm_back_wall(photo_img, crop_img, obj_type: str, idx) -> "str | None":
     directly from the photo. Authoritative for beds (headboard) and cabinet-like
     storage (back), where geometry + front-detect can't reliably tell (corner
     beds, partial/occluded silhouettes). Returns 'back'|'left'|'right'|'centre'|None."""
-    role = ("headboard (the tall padded end)" if "bed" in obj_type
+    role = ("headboard (the tall padded end)" if trait(obj_type, "bed")
             else "back (the flat side, opposite the doors/drawers/shelves)")
     prompt = (
         f"Look at the {obj_type} in this room photograph"
@@ -1205,7 +1208,7 @@ def run(output_dir: str | Path, no_wall_reasoning: bool = False) -> Path:
     all_segments: list[dict] = seg_data.get("segments", [])
     segments = [
         s for s in all_segments
-        if s.get("type") not in _SKIP_TYPES and not s.get("sam_failed")
+        if not trait(s.get("type", ""), "floor_covering") and not s.get("sam_failed")
     ]
 
     if not segments:
@@ -1347,7 +1350,18 @@ def run(output_dir: str | Path, no_wall_reasoning: bool = False) -> Path:
     # Override wall_affinity / wall with geometric wall hint.
     # The VLM often confuses left/right with oblique cameras — the
     # back-projected wall hit is always correct for wall-adjacent objects.
-    for entry in analysis.get("placement_order", []):
+    # Outdoors there are no walls: the room box is only a bounds estimate, so
+    # its "walls" say nothing about where an object stands and the VLM's
+    # answer is kept.
+    try:
+        from scene_mode import is_outdoor as _is_outdoor
+        _outdoor_scene = _is_outdoor(out_root)
+    except Exception:
+        _outdoor_scene = False
+    if _outdoor_scene:
+        print("[placement] outdoor scene — keeping the VLM's position labels "
+              "(no walls to reconcile them with)")
+    for entry in ([] if _outdoor_scene else analysis.get("placement_order", [])):
         idx = entry.get("index")
         seg = seg_by_idx.get(idx)
         if seg is None:
@@ -1385,25 +1399,15 @@ def run(output_dir: str | Path, no_wall_reasoning: bool = False) -> Path:
             # SOFA/large seating: a sofa the VLM places against a side wall almost
             # always IS against it; the footprint only reads "centre" because the
             # back-projected depth drifted off the wall (the mask still wants it).
-            # Un-binding leaves the sofa floating in the room (004818).
+            # Un-binding leaves the sofa floating in the room.
             #
-            # The same drift hits anything WIDE, and for types that are
-            # structurally wall-bound the un-bind is never right: a fireplace,
-            # bookcase or wardrobe cannot stand free in a room.  `elegant` is the
-            # worked example — the VLM correctly answered wall_affinity="left"
-            # for a 2.46 m fireplace, geometry read "centre" because the
-            # back-projected footprint of something that wide drifts off the
-            # wall, and the un-bind dropped it to "centre", leaving it rendered
-            # diagonally across the middle of the room.  Geometry is the weaker
-            # signal here, not the stronger one, so the semantic answer stands.
+            # The same drift hits anything WIDE, and for pieces that normally
+            # stand against a wall (or box storage) the un-bind is never right:
+            # the back-projected footprint of something wide drifts off the
+            # wall, so geometry is the weaker signal and the semantic answer
+            # stands.
             _t = str(entry.get("type", "")).lower().replace("-", "_")
-            _WALL_BOUND = ("sofa", "couch", "sectional", "loveseat",
-                           "fireplace", "hearth", "mantel", "mantelpiece",
-                           "bookcase", "bookshelf", "shelf", "shelving",
-                           "cabinet", "cupboard", "wardrobe", "armoire",
-                           "dresser", "sideboard", "credenza", "buffet",
-                           "radiator", "built_in", "console")
-            if any(k in _t for k in _WALL_BOUND):
+            if any_trait(_t, "against_wall", "storage_box"):
                 print(f"[placement] idx={idx}: VLM wall_affinity={vlm_wall} KEPT "
                       f"({_t} is wall-bound — geometry reads centre only because "
                       f"a wide footprint back-projects off the wall)")
@@ -1433,9 +1437,6 @@ def run(output_dir: str | Path, no_wall_reasoning: bool = False) -> Path:
     # semantic answer is the authority: ask the VLM directly from the photo and
     # override wall_affinity. The downstream bed_guard / wall-flush rotation then
     # turns the headboard/back flush against that wall automatically.
-    _BACK_WALL_TYPES = ("bed", "cabinet", "dresser", "sideboard", "console",
-                        "bookcase", "wardrobe", "chest", "tv_stand", "credenza",
-                        "buffet", "nightstand")
     if not no_wall_reasoning and photo_p is not None:
         try:
             _photo_img = Image.open(photo_p).convert("RGB")
@@ -1443,7 +1444,7 @@ def run(output_dir: str | Path, no_wall_reasoning: bool = False) -> Path:
             _photo_img = None
         for entry in (analysis.get("placement_order", []) if _photo_img is not None else []):
             t = str(entry.get("type", "")).lower().replace("-", "_")
-            if not any(k in t for k in _BACK_WALL_TYPES):
+            if not any_trait(t, "bed", "storage_box", "small_side_table"):
                 continue
             seg = seg_by_idx.get(entry.get("index"))
             crop_img = None

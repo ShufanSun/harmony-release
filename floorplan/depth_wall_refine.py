@@ -259,6 +259,6 @@ def _save_vis(scene_dir, W, H, resid, valid, cls, P, foot, lo, hi, nlo, nhi, pos
 
 if __name__ == "__main__":
     import sys
-    sd = sys.argv[1] if len(sys.argv) > 1 else "outputs/front3d/rgb_003454"
+    sd = sys.argv[1] if len(sys.argv) > 1 else "outputs/my_room"
     rep = refine_walls_with_depth(sd)
     print(json.dumps(rep, indent=2))

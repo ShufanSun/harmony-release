@@ -17,7 +17,7 @@ Outputs written to <output_dir>/ceiling/inpainted/.
 
 Usage:
     python -m object_placement.ceiling.inpaint_ceiling_objects \\
-        --output-dir outputs/front3d/rgb_003200
+        --output-dir outputs/my_room
 """
 from __future__ import annotations
 
@@ -32,6 +32,7 @@ from object_placement.wall_mounted.inpaint_wall_objects_keep_glass import (
     _GLOBAL_NEG,
     _DEFAULT_CFG,
 )
+from object_placement.prompt_text import shorten
 
 # ── Per-type completion prompt ────────────────────────────────────────────────
 _TYPE_DESCRIPTOR: dict[str, str] = {
@@ -54,7 +55,7 @@ _TYPE_DESCRIPTOR: dict[str, str] = {
 
 
 # When the reference shows the fixture mounted close to the ceiling with NO visible
-# suspension (flush drum chandeliers, semi-flush fixtures — 007406), forcing a long
+# suspension (flush drum chandeliers, semi-flush fixtures), forcing a long
 # cord/rod into the inpaint produces a 3D object whose thin stem is hard to align on
 # the ceiling plane. Use a rod-free descriptor in that case.
 _NOROD_DESCRIPTOR: dict[str, str] = {
@@ -69,7 +70,7 @@ def _has_visible_rod(mask_path: Path) -> bool:
     """True if the segmented fixture has a thin suspension stem (cord / rod / chain)
     descending from the ceiling — a narrow vertical extension above the main body.
     False for flush / drum fixtures shown mounted close to the ceiling with no
-    visible rod, where fabricating one yields a hard-to-align 3D object (007406)."""
+    visible rod, where fabricating one yields a hard-to-align 3D object."""
     try:
         import numpy as np
         m = np.array(Image.open(mask_path).convert("L")) > 127
@@ -194,7 +195,7 @@ def run(output_dir: str | Path,
                     print("  no visible rod in reference → suppressing fabricated cord/rod")
         prompt = _build_prompt(obj_type, phrase, has_rod=has_rod)
         neg = _CEIL_NEG if has_rod else _CEIL_NEG_NOROD
-        print(f"  prompt: {prompt[:110]}")
+        print(f"  prompt: {shorten(prompt, 220)}")
         result = _raw_edit(canvas, prompt, neg,
                            max(_DEFAULT_CFG * 1.8, 7.0) if seg.get("inpaint_text_driven")
                            else _DEFAULT_CFG)

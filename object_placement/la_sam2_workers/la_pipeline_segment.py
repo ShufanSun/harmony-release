@@ -46,17 +46,26 @@ if _EAGLE_EMBODIED:
     sys.path.insert(0, _EAGLE_EMBODIED)
 
 from locateanything_worker import LocateAnythingWorker  # noqa: E402
+from object_placement.object_traits import trait  # noqa: E402
 
 SAM_MODEL_TYPE = "vit_h"
 OBJ_IMG_SIZE = 768
 _BG_GREY = (185, 185, 185)
 _CANVAS_PAD = 0.08
 _CANVAS_PAD_FRAME = 0.15
-_WINDOW_LIKE = ("window", "door")
-# Large soft furniture: SAM's tight mask grabs only the rigid frame and drops
-# the mattress/cushions — prefer the whole-object (largest in-box) mask instead.
-_PREFER_FULL_MASK = {"bed", "sofa", "couch", "sectional", "daybed",
-                     "mattress", "armchair", "loveseat"}
+
+
+def _window_like(t: str) -> bool:
+    """A wall opening: keeps its full frame in the mask and canvas."""
+    return trait(t, "wall_opening")
+
+
+def _prefer_full_mask(t: str) -> bool:
+    """Large soft furniture (beds, upholstered seats): SAM's tight mask grabs only
+    the rigid frame and drops the mattress/cushions — prefer the whole-object
+    (largest in-box) mask instead."""
+    return trait(t, "bed") or (trait(t, "seating") and trait(t, "upholstered"))
+
 
 # ---- domain configs --------------------------------------------------------
 _WALL_TYPES = ["window", "door", "curtain", "painting", "mirror", "clock",
@@ -131,6 +140,33 @@ def _strip_thinking(t):
     return re.sub(r"<think>[\s\S]*?</think>", "", t, flags=re.IGNORECASE).strip()
 
 
+_VERIFY_TWO_IMAGES = """
+Image 1 is the whole photo with the red rectangle; Image 2 is a close-up of the
+outlined region (same red rectangle) so its detail is visible."""
+
+
+def _fit(im, side):
+    if max(im.size) <= side:
+        return im
+    s = side / max(im.size)
+    return im.resize((max(1, round(im.width * s)), max(1, round(im.height * s))), Image.LANCZOS)
+
+
+def _closeup(im, box, grow=2.0, min_frac=0.25):
+    """The box with its surroundings: `grow` x its size, at least min_frac of the photo."""
+    x1, y1, x2, y2 = box
+    cx, cy = (x1 + x2) / 2, (y1 + y2) / 2
+    w = max((x2 - x1) * grow, im.width * min_frac); h = max((y2 - y1) * grow, im.height * min_frac)
+    l, t = max(0, int(cx - w / 2)), max(0, int(cy - h / 2))
+    return im.crop((l, t, min(im.width, int(l + w)), min(im.height, int(t + h))))
+
+
+def _img_part(im):
+    buf = io.BytesIO(); im.save(buf, format="PNG")
+    return {"type": "image_url",
+            "image_url": {"url": "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode()}}
+
+
 def _verify(image_np, box_px, label, domain, timeout=60):
     try:
         from object_placement.vlm_backend import vlm_post
@@ -142,14 +178,18 @@ def _verify(image_np, box_px, label, domain, timeout=60):
         x1, y1, x2, y2 = (int(v) for v in box_px)
         d.rectangle([x1, y1, x2, y2], outline=(255, 0, 0),
                     width=max(4, int(0.006 * max(im.size))))
-        buf = io.BytesIO(); im.save(buf, format="PNG")
-        b64 = base64.b64encode(buf.getvalue()).decode()
         tpl = _VERIFY_WALL if domain == "wall" else _VERIFY_FURN
+        content = [{"type": "text", "text": tpl.format(label=label)}]
+        if os.environ.get("SCENEWEAVE_VERIFY_CROP", "1") != "0":
+            # whole photo at 512 px for the room context + a close-up of the box for
+            # detail: ~550 image tokens instead of ~1.4k for one full-size frame
+            content[0]["text"] = _VERIFY_TWO_IMAGES.strip() + "\n\n" + content[0]["text"]
+            content += [_img_part(_fit(im, 512)), _img_part(_fit(_closeup(im, (x1, y1, x2, y2)), 384))]
+        else:
+            content.append(_img_part(im))
         payload = {"model": "qwen3", "max_tokens": 220,
                    "chat_template_kwargs": {"enable_thinking": True},
-                   "messages": [{"role": "user", "content": [
-                       {"type": "text", "text": tpl.format(label=label)},
-                       {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64}"}}]}]}
+                   "messages": [{"role": "user", "content": content}]}
         resp = vlm_post(payload, timeout=timeout)
         resp.raise_for_status()
         raw = _strip_thinking(resp.json()["choices"][0]["message"]["content"]).upper()
@@ -220,7 +260,7 @@ def _sam_segment_box(predictor, image_np, box_px, ttype="other", exclude_boxes=N
     H, W = image_np.shape[:2]
     bx1, by1, bx2, by2 = (int(v) for v in box_px)
     bw, bh = max(1, bx2 - bx1), max(1, by2 - by1)
-    over = 0.10 if ttype in _WINDOW_LIKE else 0.05
+    over = 0.10 if _window_like(ttype) else 0.05
     dx1, dy1 = max(0, int(bx1 - bw * over)), max(0, int(by1 - bh * over))
     dx2, dy2 = min(W, int(bx2 + bw * over)), min(H, int(by2 + bh * over))
     box_area = bw * bh
@@ -239,7 +279,7 @@ def _sam_segment_box(predictor, image_np, box_px, ttype="other", exclude_boxes=N
         return float(s) * iou / (max(1.0, m_area / max(box_area, 1)) ** 0.5)
 
     clip = np.zeros((H, W), bool); clip[dy1:dy2, dx1:dx2] = True
-    if ttype in _PREFER_FULL_MASK:
+    if _prefer_full_mask(ttype):
         # Beds / sofas: SAM's tight candidate grabs only the wooden frame and
         # drops the mattress/bedding (soft, different texture). Pick the
         # candidate with the LARGEST coverage inside the box (the whole-object
@@ -281,7 +321,7 @@ def _save_canvas(image_np, mask, path, box_px=None, ttype="other"):
     if not rows.any():
         Image.new("RGB", (OBJ_IMG_SIZE, OBJ_IMG_SIZE), _BG_GREY).save(path); return
     H, W = image_np.shape[:2]
-    win = ttype in _WINDOW_LIKE
+    win = _window_like(ttype)
     r0 = int(np.argmax(rows)); r1 = int(len(rows) - 1 - np.argmax(rows[::-1]))
     c0 = int(np.argmax(cols)); c1 = int(len(cols) - 1 - np.argmax(cols[::-1]))
     if win and box_px is not None:
@@ -377,7 +417,7 @@ def main():
         # the large mask doesn't swallow a neighbour (e.g. a nightstand inside
         # the bed box).
         exclude = ([o["box_px"] for j, o in enumerate(kept) if j != i]
-                   if ttype in _PREFER_FULL_MASK else None)
+                   if _prefer_full_mask(ttype) else None)
         mask, score = _sam_segment_box(predictor, image_np, box_px, ttype, exclude_boxes=exclude)
         stem = f"segment_{i:02d}_{ttype}"
         mask_file = f"{stem}_mask.png"

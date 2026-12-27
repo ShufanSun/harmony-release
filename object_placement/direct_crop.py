@@ -1,9 +1,9 @@
 """Give Hunyuan3D the masked crop directly; inpaint only when the crop needs it.
 
 Qwen image-edit inpainting costs ~2.5 min per object, and for an object the
-photo shows whole it buys nothing: the Mathes living room's armchair came back
+photo shows whole it buys nothing: a fully visible armchair can come back
 from Qwen essentially unchanged.  It matters when the object is incomplete in
-the photo: the sofa there is cut by the side table in front of it and by the
+the photo: e.g. a sofa cut by the side table in front of it and by the
 image edge, so its crop alone would give Hunyuan half a sofa.
 
 So, per segment:
@@ -40,11 +40,16 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
-# inpainting does more than completion for these: window/door/art/mirror panes are
-# perspective-rectified planes built from the inpaint and glass is kept
-# see-through; carpets are quads.  None of them goes through Hunyuan.
-_ALWAYS_INPAINT = {"window", "door", "art", "painting", "frame", "mirror",
-                   "carpet", "rug", "mat"}
+from object_placement.object_traits import any_trait
+
+
+def _always_inpaint(typ: str) -> bool:
+    """Inpainting does more than completion for wall openings and framed art/mirrors
+    (perspective-rectified planes built from the inpaint, glass kept see-through) and
+    floor coverings (quads).  None of them goes through Hunyuan."""
+    return any_trait(typ, "wall_opening", "framed_art", "floor_covering")
+
+
 _DOMAINS = ("wall_mounted", "furniture", "decorations", "ceiling")
 
 
@@ -162,8 +167,8 @@ def prepare(run_dir: str | Path, domain: str) -> list[int] | None:
             # Reuse a real inpaint already on disk (made before inpainting was
             # switched off) rather than the crop; drop a mesh that was built from
             # the crop so it is regenerated from the inpaint.
-            # match number AND name: a re-segmented scene renumbers its objects (the
-            # bathroom's toilet became #9 and picked up inpaint_09_potted_plant.png)
+            # match number AND name: a re-segmented scene renumbers its objects (e.g. a
+            # toilet became #9 and picked up inpaint_09_potted_plant.png)
             _slug = "".join(c if c.isalnum() else "_" for c in typ).strip("_")
             real = [p for p in sorted(inp.glob(f"inpaint_{i:02d}_*.png"))
                     if p.stem[len(f"inpaint_{i:02d}_"):].lower() in (_slug.lower(), typ.lower().replace(" ", "_"))]
@@ -190,7 +195,7 @@ def prepare(run_dir: str | Path, domain: str) -> list[int] | None:
                 print(f"   [direct_crop] {i:02d} {typ}: no crop image — left out")
             continue
         if (not canvas or not (ddir / "segmented" / canvas).exists() or seg.get("sam_failed")
-                or typ.lower() in _ALWAYS_INPAINT
+                or _always_inpaint(typ)
                 or float(seg.get("coverage", 1.0) or 1.0) < 0.002):
             need.append(i); continue
         cand.append(seg)

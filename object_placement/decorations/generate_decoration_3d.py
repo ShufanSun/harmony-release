@@ -13,7 +13,7 @@ opaque-material qualifier appended to its phrase and retries once.
 
 Usage:
     python -m object_placement.decorations.generate_decoration_3d \
-        --output-dir outputs/office8
+        --output-dir outputs/my_room
 """
 
 from __future__ import annotations
@@ -113,6 +113,7 @@ def run(
     print(f"[generate_decoration_3d] {len(segments)} decoration(s) | generator: Hunyuan3D")
 
     success = 0
+    retry: list[tuple] = []      # (seg, src, glb_path, md5 path, md5) of one-off failures
     for seg in segments:
         seg_idx = seg["seg_index"]
         phrase  = seg.get("phrase", "decoration")
@@ -140,8 +141,8 @@ def run(
             continue
 
         # reuse only a mesh built from THIS source image: a re-segmented pass renumbers
-        # decorations, and index+name alone reused another object's mesh (12-18: the
-        # living room's pizza-box slot got pass 1's paper-bag mesh)
+        # decorations, and index+name alone reused another object's mesh (e.g. a
+        # pizza-box slot got pass 1's paper-bag mesh)
         import hashlib as _hl
         _sig = _hl.md5(src.read_bytes()).hexdigest() if src.exists() else ""
         _sigp = glb_path.with_suffix(".src.md5")
@@ -158,9 +159,11 @@ def run(
             continue
 
         gen_ok = False
+        unmeshable = False
         try:
             gen_ok = _generate_hunyuan(src, glb_path, texture=texture)
         except HunyuanUnmeshableError as e:
+            unmeshable = True
             print(f"  [hunyuan] {e}")
             new_src = _reinpaint_opaque(out_dir, seg_idx)
             if new_src is None:
@@ -177,9 +180,35 @@ def run(
             continue
 
         if not gen_ok:
-            print(f"  Hunyuan failed — skipping idx={seg_idx}")
+            if unmeshable:
+                print(f"  Hunyuan failed — skipping idx={seg_idx}")
+            else:
+                print(f"  Hunyuan failed — will try idx={seg_idx} once more at the end")
+                retry.append((seg, src, glb_path, _sigp, _sig))
             continue
 
+        print(f"  saved → {glb_path}")
+        _sigp.write_text(_sig)
+        seg["glb_file"] = str(glb_path.relative_to(out_dir))
+        success += 1
+
+    # A failure that is not the can't-mesh-this 404 (a dropped connection, a
+    # failed write) says nothing about the object; one late retry recovers it
+    # instead of leaving the item out of the scene.
+    for seg, src, glb_path, _sigp, _sig in retry:
+        seg_idx = seg["seg_index"]
+        print(f"\n[generate_decoration_3d] retry {seg_idx:02d} '{seg.get('phrase', '')}'")
+        try:
+            ok = _generate_hunyuan(src, glb_path, texture=texture)
+        except HunyuanUnmeshableError as e:
+            print(f"  [hunyuan] {e}")
+            ok = False
+        except Exception as e:
+            print(f"  generation error: {e}")
+            ok = False
+        if not ok:
+            print(f"  Hunyuan failed again — skipping idx={seg_idx}")
+            continue
         print(f"  saved → {glb_path}")
         _sigp.write_text(_sig)
         seg["glb_file"] = str(glb_path.relative_to(out_dir))

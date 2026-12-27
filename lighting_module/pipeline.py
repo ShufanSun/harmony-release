@@ -61,7 +61,7 @@ def run(output_dir: str | Path, image_path: str | Path | None = None,
     """Run the full lighting stage. Returns the lightings directory."""
     # Default raised from 2 to 4: with 2, a scene needing three corrections ran
     # out of iterations mid-way and shipped a half-corrected rig without saying
-    # so (pexels_2343465 — see the non-convergence warning below).  The loop
+    # so (see the non-convergence warning below).  The loop
     # still exits as soon as the VLM says "converged", so well-behaved scenes
     # cost nothing extra.
     # 0 (the default) = no iteration budget: refine until the VLM says it matches.
@@ -87,7 +87,7 @@ def run(output_dir: str | Path, image_path: str | Path | None = None,
         # found no window/lamp, so nothing reached light_sources.collect().
         # The old fallback wrote ambient 0.5 and returned, which left
         # render_blender with lights=[] and a world of 0.6 × 0.8 — pitch black
-        # (living_room8, pexels_12881062 both shipped that way), and because
+        # (scenes shipped that way), and because
         # the refine loop never ran there was no iteration to catch it.
         #
         # So: say plainly what is wrong and where to look, and write a rig that

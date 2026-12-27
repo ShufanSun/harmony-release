@@ -25,6 +25,8 @@ import json
 import os
 from pathlib import Path
 
+from object_placement.object_traits import any_trait
+
 # Re-use Hunyuan3D helpers from the furniture pipeline
 from object_placement.furniture.object_generation import (
     HunyuanUnmeshableError,
@@ -68,23 +70,15 @@ def _reinpaint_opaque(output_dir: Path, idx: int) -> Path | None:
 
 # ── Main pipeline ──────────────────────────────────────────────────────────────
 
-# Types built as thin textured plane meshes instead of a generated mesh.
-#   - window / door / frame : always flat architectural elements
-#   - art / painting        : flat 2D canvases / prints / drawings.  Non-flat
-#     wall art (crochet, tapestry, sculpture) should be detected as "other"
-#     (or another non-planar type) so it falls through to 3D generation.
-_WINDOW_PLANE_TYPES = {"window", "door", "art", "painting", "frame"}
-# 12-18: other flat wall pieces (the desk scene's chalkboard went to Hunyuan from a
-# perspective crop with the occluders bitten out, so it came out skewed and ragged,
-# not flat on the wall).  Any type containing one of these words is a flat plane.
-_FLAT_WALL_WORDS = ("chalkboard", "blackboard", "whiteboard", "board", "poster", "map",
-                    "calendar", "canvas", "print", "picture", "photo", "artwork",
-                    "painting", "sign", "notice", "tapestry_flat", "wall_art")
-
-
+# Objects built as thin textured plane meshes instead of a generated mesh:
+# openings in the wall, framed art and other flat, thin wall pieces (a flat
+# piece sent to Hunyuan from a perspective crop comes out skewed and ragged,
+# not flat on the wall).  Non-flat wall objects fall through to 3D generation.
 def _is_flat_wall(obj_type: str) -> bool:
-    t = (obj_type or "").lower()
-    return t in _WINDOW_PLANE_TYPES or any(w in t for w in _FLAT_WALL_WORDS)
+    # mirrors and screens stay 3D (frame/body depth, reflections); see place_objects._is_plane
+    t = obj_type or ""
+    return (any_trait(t, "wall_opening", "flat_on_wall", "framed_art")
+            and not any_trait(t, "mirror", "screen"))
 
 
 def run(wall_mounted_dir: str | Path,
@@ -170,12 +164,11 @@ def run(wall_mounted_dir: str | Path,
             # Rectify every plane type: windows/doors are often captured at an
             # angle (perspective trapezoid); art/painting/frame need the same
             # fronto-parallel correction.
-            _RECTIFY_TYPES = {"window", "door", "art", "painting", "frame"}
-            rectify = obj_type in _RECTIFY_TYPES or _is_flat_wall(obj_type)
+            rectify = True
             # SCENEWEAVE_NO_WINDOW_RECTIFY=1 keeps curtained/soft windows as a
             # flat plane straight from the segmentation instead of warping them
             # fronto-parallel (which turns a curtain into a narrow "frame" strip).
-            if os.environ.get("SCENEWEAVE_NO_WINDOW_RECTIFY") and obj_type in ("window", "curtain"):
+            if os.environ.get("SCENEWEAVE_NO_WINDOW_RECTIFY") and any_trait(obj_type, "glazed", "window_covering"):
                 rectify = False
             try:
                 img     = _Image.open(src).convert("RGB")

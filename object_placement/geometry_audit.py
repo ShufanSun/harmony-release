@@ -32,16 +32,7 @@ from pathlib import Path
 
 import numpy as np
 
-# Who yields to whom when two footprints overlap: the LOWER priority moves.
-# Mirrors seating_group._PRIORITY so the two passes never fight each other.
-_PRIORITY = {
-    "sofa": 5, "sectional": 5, "bed": 5,
-    "bookcase": 4, "cabinet": 4, "shelf": 4, "wardrobe": 4, "dresser": 4,
-    "fireplace": 4,
-    "desk": 3, "dining_table": 3,
-    "coffee_table": 2, "side_table": 2, "end_table": 2, "nightstand": 2,
-    "chair": 1, "armchair": 1, "stool": 1, "ottoman": 1, "plant": 1,
-}
+from object_placement.object_traits import trait
 
 # An overlap below this is contact, not interpenetration (a chair tucked under a
 # desk legitimately shares floor area).
@@ -57,7 +48,10 @@ _MAX_PUSH_FROM_PHOTO_M = 0.6
 
 
 def _prio(o) -> int:
-    return _PRIORITY.get(str(o.get("type", "")).lower(), 2)
+    """Who yields when two footprints overlap: the LOWER priority moves.
+    seating_group's priority, so the two passes never fight each other."""
+    from object_placement.furniture.seating_group import _type_priority
+    return _type_priority(str(o.get("type", "") or ""))
 
 
 def _yaw(o) -> float:
@@ -194,7 +188,7 @@ def audit(placements: list[dict], room_w: float, room_d: float,
     corrections: list[dict] = []
 
     # Anything with no usable floor footprint is REPORTED, never silently
-    # dropped: that is how living_room004's glass side table disappeared — the
+    # dropped: that is how a glass side table disappeared — the
     # pipeline reclassified it wall_mounted with depth 1.7 cm and no
     # position_m, so every floor-space pass skipped it and nothing said so.
     for o in placements:
@@ -270,16 +264,16 @@ def audit(placements: list[dict], room_w: float, room_d: float,
                 axis, depth = res
                 # Intentional overlaps: chairs tucked at a dining table, and a
                 # dining table overhanging the seat of its sofa/bench (banquette).
-                _ta = str(a.get("type", "")).lower().replace("-", "_")
-                _tb = str(b.get("type", "")).lower().replace("-", "_")
-                _pair = {_ta, _tb}
-                _DT = {"dining_table", "kitchen_table", "table", "desk"}
-                _CH = {"chair", "office_chair", "stool"}
-                _BN = {"sofa", "couch", "loveseat", "sectional", "bench"}
-                if _pair & _DT and _pair & _CH and depth <= _CHAIR_TUCK_M:
+                _ta = str(a.get("type", "") or "")
+                _tb = str(b.get("type", "") or "")
+                # a table chairs tuck under; a one-person seat; a side-by-side seat
+                _dt = [trait(t, "table") and trait(t, "chairs_tuck_under") for t in (_ta, _tb)]
+                _ch = [trait(t, "seating") and not trait(t, "multi_seat") for t in (_ta, _tb)]
+                _bn = [trait(t, "multi_seat") for t in (_ta, _tb)]
+                if ((_dt[0] and _ch[1]) or (_dt[1] and _ch[0])) and depth <= _CHAIR_TUCK_M:
                     continue
-                if _pair & _DT and _pair & _BN:
-                    _seat = a if _ta in _BN else b
+                if (_dt[0] and _bn[1]) or (_dt[1] and _bn[0]):
+                    _seat = a if _bn[0] else b
                     if depth <= 0.5 * float((_seat.get("size_m") or {}).get("depth_m", 0.9)):
                         continue
                 # The lower-priority piece yields; ties go to the smaller one.
@@ -314,7 +308,7 @@ def audit(placements: list[dict], room_w: float, room_d: float,
                 before = [round(float(p[0]), 4), round(float(p[2]), 4)]
                 # Never push a piece far from where its photo silhouette put it:
                 # a large overlap is a sizing/placement error upstream, and
-                # translating it 0.5-1 m just moves the error (living_room_01).
+                # translating it 0.5-1 m just moves the error.
                 _org = mover.get("_photo_xz") or mover.get("_mask_origin_xz")
                 if _org is not None:
                     _nx = float(p[0]) + float(push[0]); _nz = float(p[2]) + float(push[1])
@@ -400,8 +394,8 @@ def render_plan(placements: list[dict], room_w: float, room_d: float,
     reference-camera view they are not, which is why this exists.
 
     PASS `cam` WHEN THE PLAN IS SHOWN TO A VLM.  World-X order is NOT screen-X
-    order: the reference camera is usually oblique, so sorting office8's objects
-    by world X gives pixel columns 672, 1427, 882, 1710, 2059, 1036 — not
+    order: the reference camera is usually oblique, so sorting a scene's objects
+    by world X can give pixel columns 672, 1427, 882, 1710, 2059, 1036 — not
     monotonic.  A model told only "image x = world X" will therefore read
     left/right off this plan in a way that contradicts the photograph.  With
     `cam` the camera marker and its view wedge are drawn, so "left of the

@@ -22,38 +22,21 @@ from typing import Iterable
 
 import numpy as np
 
-# Substrings (lowercase) that mark a placement as a light source
-_LAMP_TOKENS = ("lamp", "lantern", "candle")
-_CEILING_TOKENS = ("chandelier", "pendant", "ceiling_light", "ceiling light",
-                   "sconce", "wall_light", "wall light", "spotlight",
-                   "track_light", "track light", "recessed", "downlight",
-                   "flush mount", "dome light", "ceiling lamp")
-_WINDOW_TOKENS = ("window", "skylight", "french_door", "glass_door",
-                  # a curtain/drape covers a window → it IS the daylight source
-                  "curtain", "drape", "sheer", "blinds")
+from object_placement.object_traits import any_trait, trait
 
-
-def _matches(text: str, tokens: Iterable[str]) -> bool:
-    t = text.lower()
-    return any(tok in t for tok in tokens)
 
 
 def _classify(type_str: str, phrase: str) -> str | None:
-    blob = f"{type_str} {phrase}".lower()
-    # Ceiling tokens first: a chandelier/pendant phrase often also contains
-    # "lamp" (e.g. "chandelier pendant lamp"), which must not fall through to
-    # the generic lamp bucket — ceiling-mount wording is more specific.
-    if _matches(blob, _CEILING_TOKENS):
-        return "ceiling_fixture"
-    if _matches(blob, _LAMP_TOKENS):
+    label = type_str or phrase
+    # A light source fixed to the ceiling or a wall is a fixture; any other
+    # light source is a point-light lamp.
+    if trait(label, "light_source"):
+        if any_trait(label, "ceiling_mounted", "wall_mounted"):
+            return "ceiling_fixture"
         return "lamp"
-    if _matches(blob, _WINDOW_TOKENS):
+    # a glazed opening lets daylight in; a curtain or blind covers one, so it marks one too
+    if any_trait(label, "glazed", "window_covering"):
         return "window"
-    # A bare "light" (a wall sconce typed simply "light", a floor/reading
-    # "light", …) is still an emitter — treat it as a point-light lamp.  Runs
-    # last so "ceiling light"/"window"/"lamp" keep their specific kinds.
-    if "light" in blob:
-        return "lamp"
     return None
 
 
@@ -77,6 +60,35 @@ def _abs_glb(out_dir: Path, source_dir: Path, entry: dict) -> Path | None:
         if cand2.exists():
             return cand2
     return None
+
+
+def _placed_size(glb: Path | None, scale, rotation) -> dict:
+    """World-space extent of a placed GLB as {width_m, height_m, depth_m}.
+
+    Stages that store only a scale (the ceiling phase) never write size_m, and
+    an empty size reaches the VLM as a 0x0x0 m source and shrinks the glow /
+    area-light radius downstream to its floor.  Mirror the ceiling placer's
+    transform: it scales the sub-mesh with the most faces, then rotates it.
+    """
+    if glb is None or not Path(glb).exists() or scale is None:
+        return {}
+    try:
+        import trimesh
+        loaded = trimesh.load(str(glb), force="scene")
+        subs = (list(loaded.geometry.values()) if isinstance(loaded, trimesh.Scene)
+                else [loaded])
+        if not subs:
+            return {}
+        mesh = max(subs, key=lambda g: len(g.faces))
+        sc = np.broadcast_to(np.asarray(scale, dtype=float), (3,))
+        R = np.asarray(rotation if rotation is not None else np.eye(3), dtype=float)
+        v = (np.asarray(mesh.vertices, dtype=float) * sc[None, :]) @ R.T
+        ext = v.max(axis=0) - v.min(axis=0)
+    except Exception as e:
+        print(f"[lighting] could not measure {Path(glb).name}: {e}")
+        return {}
+    return {"width_m": float(ext[0]), "height_m": float(ext[1]),
+            "depth_m": float(ext[2])}
 
 
 def _abs_inpaint(source_dir: Path, entry: dict) -> Path | None:
@@ -184,7 +196,10 @@ def collect(output_dir: str | Path) -> list[dict]:
                 "inpaint": str(inp) if inp.exists() else None,
                 "position_m": list(map(float, e["position_m"])),
                 "rotation_3x3": np.eye(3).tolist(),
-                "size_m": {},
+                # the furniture phase records the placed size; measure the
+                # GLB only when an older placement file lacks it
+                "size_m": dict(e.get("size_m") or {}) or _placed_size(
+                    glb, e.get("scale"), e.get("rotation_3x3")),
                 "raw": e,
             })
 
@@ -221,7 +236,9 @@ def collect(output_dir: str | Path) -> list[dict]:
                 "position_m": list(map(float, plc["position_m"])),
                 "rotation_3x3": np.array(plc.get("rotation_3x3", np.eye(3)),
                                          dtype=float).tolist(),
-                "size_m": dict(seg.get("size_m") or {}),
+                # the ceiling phase stores only scale + rotation, so measure
+                "size_m": dict(seg.get("size_m") or plc.get("size_m") or {})
+                          or _placed_size(glb, plc.get("scale"), plc.get("rotation_3x3")),
                 "raw": seg,
             })
 

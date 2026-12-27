@@ -24,6 +24,8 @@ import shutil
 import subprocess
 from pathlib import Path
 
+from object_placement.object_traits import any_trait
+
 # Radiometric power (Watts) at the source kind's *nominal* VLM intensity; the
 # actual power scales with the VLM-estimated intensity (see _power).
 # window default is per-window; scenes with many windows (e.g. 4) over-light and
@@ -44,6 +46,28 @@ _KIND_COLOR = {
     "lamp": [1.0, 0.85, 0.65],             # ~2700K warm
 }
 
+
+
+def _ceiling_affine(glb_path, plc):
+    """4x4 (glTF Y-up scene coords) reproducing place_ceiling_objects._ceiling_transform."""
+    import numpy as _np
+    import trimesh as _tm
+    m = _tm.load(str(glb_path), force="mesh")
+    v = _np.asarray(m.vertices, dtype=_np.float64)
+    scale = _np.asarray(plc.get("scale", [1, 1, 1]), dtype=_np.float64)
+    R = _np.asarray(plc.get("rotation_3x3", _np.eye(3)), dtype=_np.float64)
+    pos = _np.asarray(plc["position_m"], dtype=_np.float64)
+    c = _np.array([(v[:, 0].min() + v[:, 0].max()) / 2.0, 0.0,
+                   (v[:, 2].min() + v[:, 2].max()) / 2.0])
+    A = R @ _np.diag(scale)
+    w = (v - c) @ A.T
+    t = _np.array([pos[0] - (w[:, 0].min() + w[:, 0].max()) / 2.0,
+                   pos[1] - w[:, 1].max(),
+                   pos[2] - (w[:, 2].min() + w[:, 2].max()) / 2.0])
+    M = _np.eye(4)
+    M[:3, :3] = A
+    M[:3, 3] = t - A @ c
+    return M.tolist()
 
 def _power(kind: str, intensity, scale: float) -> float:
     """Map a VLM intensity (small, ~0.05–0.5) to Cycles Watts for `kind`."""
@@ -143,17 +167,16 @@ def _collect_glass_objects(out: Path) -> list[dict]:
         # wall and they vanish, so keep their inpainted daylight-pane texture
         # OPAQUE instead.
         tmap = {k: v for k, v in mats.items()
-                if float(v.get("transmission", 0.0) or 0.0) >= 0.6
-                and not any(w in k.lower() for w in
-                            ("chair", "sofa", "couch", "bed", "stool", "bench",
-                             "armchair", "window"))}
+                if float(v.get("transmission", 0.0) or 0.0) >= 0.6}
         if not tmap:
             continue
         plist = places if isinstance(places, list) else places.get("placements", [])
         for p in plist:
             gp = p.get("glb_path") or p.get("glb") or ""
             props = tmap.get(os.path.basename(gp))
-            if props and p.get("position_m"):
+            # never seats, beds or wall openings (see above)
+            if props and p.get("position_m") and not any_trait(
+                    str(p.get("type") or os.path.basename(gp)), "seating", "bed", "wall_opening"):
                 glass.append({
                     "position_m": list(map(float, p["position_m"])),
                     "transmission": float(props.get("transmission", 0.8)),
@@ -177,8 +200,8 @@ def render(out_dir: str | Path, sources: list[dict] | None = None,
     # it renders objects floating in a grey void.
     scene_glb = out / "scene_full.glb"
     # The lighting stage runs BEFORE assemble_scene, so on a --rerun-dir resume
-    # scene_full.glb is the PREVIOUS run's scene: living_room_01's re-placed
-    # furniture rendered with the old layout. Use it only if it is newer than
+    # scene_full.glb is the PREVIOUS run's scene: re-placed furniture would
+    # be rendered with the old layout. Use it only if it is newer than
     # every placement that feeds it; otherwise fall back to this run's scene.
     if scene_glb.exists():
         _feeds = [out / "furniture" / "furniture_placements.json",
@@ -286,9 +309,19 @@ def render(out_dir: str | Path, sources: list[dict] | None = None,
                     # disappears entirely).
                     lit = ldir / "objects" / f"lit_{Path(gf).stem}.glb"
                     if lit.exists():
-                        extra.append({"glb": str(lit),
-                                      "position_m": plc["position_m"],
-                                      "scale": plc.get("scale", [1, 1, 1])})
+                        ent = {"glb": str(lit),
+                               "position_m": plc["position_m"],
+                               "scale": plc.get("scale", [1, 1, 1])}
+                        # The ceiling stage does not place the mesh as plain
+                        # scale+offset: it centres it, scales, rotates (the
+                        # up-axis fit) and hangs its TOP at position_m.y.
+                        # Hand Blender that exact affine so the glowing copy
+                        # lands where the baked one was.
+                        try:
+                            ent["matrix_4x4"] = _ceiling_affine(lit, plc)
+                        except Exception as e:
+                            print(f"[render] ceiling affine failed for {lit.name}: {e}")
+                        extra.append(ent)
         except Exception:
             pass
 

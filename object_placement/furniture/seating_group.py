@@ -23,8 +23,8 @@ reliably, flush to a wall) and then separate overlaps:
       higher-priority / wall-anchored neighbour until footprints clear.
     • Caps obviously over-tall pieces (occluded base inflates the height estimate).
 
-Everything is computed from the scene's own sofa/table/camera geometry — no
-per-scene constants beyond the type tables.
+Everything is computed from the scene's own sofa/table/camera geometry; what
+kind of piece an object is comes from its VLM-decided traits.
 """
 from __future__ import annotations
 
@@ -33,30 +33,52 @@ from pathlib import Path
 
 import numpy as np
 
-_TABLE_TYPES = {"coffee_table", "coffee table", "cocktail_table"}
-_CHAIR_TYPES = {"chair", "armchair", "accent_chair", "lounge_chair"}
-_SOFA_TYPES  = {"sofa", "couch", "loveseat", "sectional", "sectional_sofa",
-                "corner_sofa", "l_sofa", "l_shaped_sofa"}
+from object_placement.object_traits import trait, typical_size_m
+
+
+def _type(o) -> str:
+    return str(o.get("type", "") or "")
+
+
+def _is_sofa(t: str) -> bool:
+    """Upholstered seat for several people side by side."""
+    return trait(t, "multi_seat") and trait(t, "upholstered")
+
+
+def _is_coffee_table(t: str) -> bool:
+    """Low table in front of seating (not a small side table)."""
+    return trait(t, "low_table") and not trait(t, "small_side_table")
+
+
+def _is_single_chair(t: str) -> bool:
+    """Seat for one person that has a front (not a stool/pouf)."""
+    return (trait(t, "seating") and not trait(t, "multi_seat")
+            and not trait(t, "no_clear_front"))
 
 GAP_TABLE_M   = 0.30   # clearance between sofa front and table near edge
 MIN_CAM_CLEAR = 1.8    # chairs kept at least this far from the camera
 CHAIR_FWD     = 0.65   # chairs seated this far IN FRONT OF the table (toward cam)
 MARGIN        = 0.08   # clearance left between pieces after separation
 
-_PRIORITY = {
-    "sofa": 5, "sectional": 5, "bed": 5,
-    "bookcase": 4, "cabinet": 4, "shelf": 4, "wardrobe": 4, "dresser": 4,
-    "desk": 3, "dining_table": 3,
-    "coffee_table": 2, "side_table": 2, "end_table": 2, "nightstand": 2,
-    "chair": 1, "armchair": 1, "stool": 1, "ottoman": 1, "plant": 1,
-}
-_MAX_H = {
-    # Tall shelving is legitimate (full-height bookcases ~2 m) — only cap clearly
-    # implausible values. Low pieces stay tightly capped.
-    "bookcase": 2.2, "cabinet": 2.1, "shelf": 2.2, "dresser": 1.3, "wardrobe": 2.3,
-    "side_table": 0.7, "coffee_table": 0.6, "nightstand": 0.8,
-    "chair": 1.2, "armchair": 1.1, "sofa": 1.1, "plant": 2.0,
-}
+def _type_priority(t: str) -> int:
+    """Who yields in collision separation: big wall pieces stay, small ones move."""
+    if _is_sofa(t) or trait(t, "bed"):
+        return 5
+    if trait(t, "storage_box"):
+        return 4
+    if trait(t, "low_table") or trait(t, "small_side_table"):
+        return 2
+    if trait(t, "table"):
+        return 3
+    if trait(t, "seating") or (trait(t, "no_clear_front") and trait(t, "floor_furniture")):
+        return 1
+    return 2
+
+
+def _max_height(t: str):
+    """Cap for clearly implausible heights: well above the type's typical height."""
+    sz = typical_size_m(t)
+    return 1.25 * sz[2] + 0.15 if sz and sz[2] > 0 else None
 
 
 def _rot_to_dir(local_front, dx, dz):
@@ -78,7 +100,7 @@ def _footprint(o) -> float:
 
 
 def _prio(o) -> int:
-    p = _PRIORITY.get(o.get("type"), 2)
+    p = _type_priority(_type(o))
     if o.get("_anchored_to_sofa"):
         p += 1
     return p
@@ -116,7 +138,7 @@ def anchor_group(placements, cam, scene: Path,
     _attach_boxes(placements, scene)
     cam_pos = np.asarray(cam["position_m"], float)
 
-    sofa = max((o for o in placements if o.get("type") in _SOFA_TYPES),
+    sofa = max((o for o in placements if _is_sofa(_type(o))),
                key=_footprint, default=None)
     if sofa is None:
         return
@@ -129,7 +151,7 @@ def anchor_group(placements, cam, scene: Path,
     s_depth = float(sofa.get("size_m", {}).get("depth_m", 0.8))
     s_box = sofa.get("box_px")
 
-    tables = [o for o in placements if o.get("type") in _TABLE_TYPES]
+    tables = [o for o in placements if _is_coffee_table(_type(o))]
     central = None
     if tables and s_box is not None:
         cands = [o for o in tables
@@ -176,7 +198,7 @@ def anchor_group(placements, cam, scene: Path,
         # mis-demoted on a long sofa.
         # Lateral half-length = the sofa's world extent PERPENDICULAR to front_dir.
         # Don't assume width_m is the seat length: a sofa facing ±X has its seat
-        # length along Z stored as depth_m (004242: width_m=0.87, depth_m=2.19), so
+        # length along Z stored as depth_m (e.g. width_m=0.87, depth_m=2.19), so
         # width_m/2 grossly understates the half-length and a centred table near the
         # sofa's end gets mis-demoted to a side table.
         _sw = float(sofa.get("size_m", {}).get("width_m", 1.8))
@@ -188,12 +210,11 @@ def anchor_group(placements, cam, scene: Path,
         # An L-shaped sectional seats in two directions, so the central table can
         # legitimately sit further off the width-centre (e.g. in front of the
         # chaise return) — widen the lateral tolerance so it isn't mis-demoted.
-        _is_sectional = sofa.get("type", "") in {
-            "sectional", "sectional_sofa", "corner_sofa", "l_sofa", "l_shaped_sofa"}
+        _is_sectional = trait(sofa.get("type", ""), "l_shaped")
         lateral_cap = max(0.80, 0.9 * s_half_len) + (0.7 if _is_sectional else 0.0)
         # A table whose footprint OVERLAPS the sofa is the central coffee table
         # mis-placed (you never park a side table inside the sofa) — re-anchor it in
-        # front rather than demoting it and leaving the collision (004242).
+        # front rather than demoting it and leaving the collision.
         _tw = float(central.get("size_m", {}).get("width_m", 0.5))
         _td = float(central.get("size_m", {}).get("depth_m", 0.5))
         _tR = np.asarray(central.get("rotation_3x3", np.eye(3).tolist()), float)
@@ -222,8 +243,8 @@ def anchor_group(placements, cam, scene: Path,
         # L-sectional), so cap the lateral offset so it stays roughly in front of
         # the sofa (still allowing a modest off-centre nudge from the photo).
         # Keep the table near its SILHOUETTE lateral position — only clear the
-        # collision, don't yank it to the sofa's dead centre (004242: pulling it
-        # fully central put it far from where the photo shows it). Allow up to the
+        # collision, don't yank it to the sofa's dead centre (pulling it
+        # fully central can put it far from where the photo shows it). Allow up to the
         # sofa's lateral half-length (so it can sit toward a long sofa's end) but
         # never wildly off to one side.
         _LAT_CAP = float(np.clip(s_half_len, 0.6, 1.1))
@@ -236,7 +257,7 @@ def anchor_group(placements, cam, scene: Path,
         # over-states how far ahead the seat face actually is, shoving the table
         # metres into the room.  A real sofa seat-front is ≲0.55 m from centre.
         # Forward extent = the sofa's half-extent ALONG front_dir — NOT depth_m/2,
-        # which for a ±X-facing sofa is the seat WIDTH (004242: depth_m=2.19), wildly
+        # which for a ±X-facing sofa is the seat WIDTH (e.g. depth_m=2.19), wildly
         # over-stating the seat-front and shoving the table far past its silhouette.
         _fwd_half = abs(_shx * front_dir[0]) + abs(_shz * front_dir[1])
         _seat_front = min(_fwd_half, 0.55)
@@ -259,7 +280,7 @@ def anchor_group(placements, cam, scene: Path,
         # seat-front clearance) — never pull it back toward the sofa.  The old
         # tight band (+0.15) yanked silhouette-correct tables back, rendering them
         # SMALLER (further from camera) and off their silhouette bbox
-        # (living_room9: z 2.30→1.81).  Room-containment is the backstop for any
+        # (e.g. z 2.30→1.81).  Room-containment is the backstop for any
         # egregiously over-deep back-projection.
         new_along = float(max(along, min_off))
         s_pos_xz = np.array([s_pos[0], s_pos[2]])
@@ -287,7 +308,7 @@ def anchor_group(placements, cam, scene: Path,
 
     tx, tz = float(t_pos_xz[0]), float(t_pos_xz[1])
     for o in placements:
-        if o.get("type") not in _CHAIR_TYPES:
+        if not _is_single_chair(_type(o)):
             continue
         if o.get("wall_affinity") not in (None, "centre"):
             continue
@@ -305,7 +326,7 @@ def anchor_group(placements, cam, scene: Path,
 
 def _cap_heights(placements) -> None:
     for o in placements:
-        cap = _MAX_H.get(o.get("type"))
+        cap = _max_height(_type(o))
         s = o.get("size_m", {})
         h = s.get("height_m")
         if cap and h and h > cap + 1e-3:
@@ -505,7 +526,7 @@ def _vlm_layout_round(placements, scene: Path, room_w, room_d, overlaps) -> int:
         # Silhouette is the authority: a free-standing piece (chair, ottoman)
         # must not be teleported far from where its segmentation mask placed it.
         # Without this the VLM "resolves" a collision by jumping a lounge chair to
-        # the opposite side of the room (004160: left chair → far right). Bound the
+        # the opposite side of the room (left chair → far right). Bound the
         # move to a radius around _mask_origin_xz; a minor residual overlap on the
         # correct side beats a chair on the wrong side.
         _mo = o.get("_mask_origin_xz")
@@ -546,10 +567,6 @@ def _vlm_resolve_collisions(placements, cam, scene: Path, room_w, room_d,
 
 
 # ── dining / meeting chair-group arrangement ─────────────────────────────────
-_DINING_TABLE_TYPES = {"dining_table", "dining table", "meeting_table",
-                       "meeting table", "round_table", "round table", "table"}
-_DINING_CHAIR_TYPES = {"chair", "dining_chair", "dining chair", "armchair",
-                       "side_chair", "office_chair"}
 CHAIR_TABLE_GAP = -0.08  # chair-to-table offset. NEGATIVE (tuck under): chairs &
                          # tables are placed at their PRE-clamp (oversized) sizes
                          # but render shrunk by the per-type scale-clamp, leaving a
@@ -729,6 +746,47 @@ def _vlm_count_chairs(scene):
         return None
 
 
+def _is_dining_table_type(t: str) -> bool:
+    """A free-standing table that chairs tuck under (not a wall desk, not a
+    low/side table)."""
+    return (trait(t, "table") and trait(t, "chairs_tuck_under")
+            and not trait(t, "against_wall")
+            and not trait(t, "low_table") and not trait(t, "small_side_table"))
+
+
+def _in_separate_seating(o, placements, groups: dict, entries: dict) -> bool:
+    """Whether chair `o` belongs to a seating arrangement SEPARATE from a
+    dining/meeting set, judged by what the VLM grouped it with.
+
+    `groups` maps placement index -> the free-text `group` label of
+    placement_analysis, `entries` index -> its analysis entry.  The label's
+    words are never read: it only says which pieces belong together.  The
+    chair is separate when its group holds no table chairs tuck under, it does
+    not face one, and the group is a lounge arrangement -- it holds a sofa-like
+    seat or a low (coffee/side) table, or the chair itself is an upholstered
+    seat with arms.  A plain chair group without a table (a chair set whose
+    table the VLM grouped on its own) stays with the dining set."""
+    i = o.get("index")
+    g = groups.get(i)
+    if not g:
+        return False
+    ptype = {p.get("index"): _type(p) for p in placements}
+
+    def _t(j):
+        return ptype.get(j) or str((entries.get(j) or {}).get("type") or "")
+    members = [j for j, gj in groups.items() if gj == g]
+    if any(_is_dining_table_type(_t(j)) for j in members):
+        return False
+    faces = (entries.get(i) or {}).get("facing_toward")
+    if faces is not None and _is_dining_table_type(_t(faces)):
+        return False
+    if any(trait(_t(j), "multi_seat") or trait(_t(j), "low_table")
+           for j in members if j != i):
+        return True
+    t = _type(o)
+    return trait(t, "has_arms") and trait(t, "upholstered")
+
+
 def arrange_chair_group(placements, cam, scene: Path, room_w: float,
                         room_d: float, use_vlm: bool = True) -> None:
     """Table-FIRST dining/meeting layout: keep the table where it was placed,
@@ -736,24 +794,17 @@ def arrange_chair_group(placements, cam, scene: Path, room_w: float,
     → split on the long sides), every chair facing the table.  A chair whose mesh
     is missing borrows a sibling chair's GLB from the same group."""
     def _is_dining_table(o):
-        t = str(o.get("type", "")).lower().replace("_", " ")
-        if "table" not in t:
-            return False
-        if any(x in t for x in ("coffee", "side", "end", "console",
-                                 "nightstand", "cocktail", "tv", "bedside")):
-            return False
-        return ("dining" in t or "meeting" in t or "round" in t or t.strip() == "table")
+        # a free-standing table that chairs tuck under (not a wall desk, not a
+        # low/side table)
+        t = _type(o)
+        return (trait(t, "table") and trait(t, "chairs_tuck_under")
+                and not trait(t, "against_wall")
+                and not trait(t, "low_table") and not trait(t, "small_side_table"))
 
     def _is_dining_chair(o):
-        t = str(o.get("type", "")).lower()
-        if "chair" not in t:
-            return False
-        # Exclude lounge/wicker/recliner seating: these belong to a separate
-        # (e.g. "foreground lounge") group and must not be absorbed into the
-        # dining-table arrangement, displacing real dining chairs.
-        if any(x in t for x in ("lounge", "wicker", "recliner", "rocking", "papasan")):
-            return False
-        return True   # dining/side/office/armchair around a dining table
+        # single seat with a front; lounge seating in its own group is
+        # dropped below by _is_separate_seating
+        return _is_single_chair(_type(o))
 
     def _is_real_chair(o):
         # Drop a FALSE 'chair' detection — a flat/round blob (no backrest and not
@@ -773,27 +824,24 @@ def arrange_chair_group(placements, cam, scene: Path, room_w: float,
         return height_dom or (_chair_seat_front_local(gp) is not None)
 
     # ── Keep accent/lounge seating OUT of the dining-chair set ───────────────
-    # placement_analysis assigns each piece a free-text `group` (e.g. "transparent
-    # dining chair set" vs "red armchair seating group").  An accent armchair placed
-    # geometrically near the table would otherwise be absorbed here, mixing types and
-    # disabling same-style unification.  Read the analysis groups and drop chairs the
-    # VLM put in a SEPARATE seating arrangement (so the real dining set unifies).
-    _grp = {}
+    # placement_analysis assigns each piece a free-text `group` label.  An accent
+    # armchair placed geometrically near the table would otherwise be absorbed
+    # here, mixing types and disabling same-style unification.  The group label is
+    # free text, so it is used only to say WHICH pieces the VLM grouped together;
+    # whether a group is a lounge arrangement is decided from its members' traits.
+    _grp, _ent = {}, {}
     try:
         import json as _json
         _an = _json.load(open(Path(scene) / "furniture" / "placement_analysis.json"))
         for _e in _an.get("placement_order", []):
-            if _e.get("index") is not None and _e.get("group"):
-                _grp[_e["index"]] = str(_e["group"]).lower()
+            if _e.get("index") is not None:
+                _ent[_e["index"]] = _e
+                if _e.get("group"):
+                    _grp[_e["index"]] = str(_e["group"]).lower().strip()
     except Exception:
-        _grp = {}
-
+        _grp, _ent = {}, {}
     def _is_separate_seating(o):
-        g = _grp.get(o.get("index"))
-        if not g or "dining" in g or "meeting" in g:
-            return False
-        return any(k in g for k in ("armchair", "accent", "lounge", "sofa",
-                                    "seating group", "reading", "foreground"))
+        return _in_separate_seating(o, placements, _grp, _ent)
 
     tables = [o for o in placements if _is_dining_table(o)]
     chairs = [o for o in placements if _is_dining_chair(o)]
@@ -815,7 +863,7 @@ def arrange_chair_group(placements, cam, scene: Path, room_w: float,
         # Drop DUPLICATE chair detections: GDINO sometimes finds the same chair
         # twice with overlapping (non-contained) boxes that the segment-stage
         # dedup misses; they back-project to two spots and inflate the chair count
-        # (005440: a 3rd "chair" that was a duplicate of the back chair). Collapse
+        # (e.g. a 3rd "chair" that was a duplicate of the back chair). Collapse
         # same-chair boxes by IoU, keeping the larger box.
         def _box_iou(a, b):
             if not a or not b:
@@ -847,6 +895,25 @@ def arrange_chair_group(placements, cam, scene: Path, room_w: float,
 
     table = max(tables, key=_footprint)
     tc = np.array([float(table["position_m"][0]), float(table["position_m"][2])])
+    # A chair belongs to this table's set only if the photo put it AT the table: its own
+    # photo-fitted floor position within about one chair depth of the table's edge.
+    # Membership by type name alone pulled an office chair from its desk (0 px off
+    # its photo box) to a 0.47 m glass side table 1.7 m away and shrank it x0.61.
+    _ts0 = table.get("size_m", {})
+    _rt = 0.5 * max(float(_ts0.get("width_m", 1.0)), float(_ts0.get("depth_m", 1.0)))
+    _near = []
+    for c in chairs:
+        _cs = c.get("size_m", {})
+        _cd = max(float(_cs.get("width_m", 0.5)), float(_cs.get("depth_m", 0.5)))
+        _d = float(np.hypot(float(c["position_m"][0]) - tc[0], float(c["position_m"][2]) - tc[1]))
+        if _d - _rt <= max(0.6, 1.5 * _cd):
+            _near.append(c)
+        else:
+            print(f"[chair_group] idx{c.get('index')} {c.get('type')} is {_d - _rt:.2f} m from "
+                  f"table idx{table.get('index')}'s edge — not part of its set, left where the photo put it")
+    chairs = _near
+    if not chairs:
+        return
     # Pin the table to this anchor: the chairs are arranged around it, so a later
     # collision/VLM round must not drift the table away from its chairs (the VLM
     # layout round is non-deterministic and was relocating the table). apply()
@@ -882,7 +949,7 @@ def arrange_chair_group(placements, cam, scene: Path, room_w: float,
     ts = table.get("size_m", {})
     tw = float(ts.get("width_m", 1.0)); td = float(ts.get("depth_m", 1.0))
     aspect = max(tw, td) / max(min(tw, td), 1e-3)
-    is_round = ("round" in str(table.get("type", "")).lower()) or aspect < 1.25
+    is_round = trait(_type(table), "no_clear_front") or aspect < 1.25
     R = np.asarray(table.get("rotation_3x3", np.eye(3).tolist()), float)
     if not is_round:
         # Un-tilt the desk/table: snap its yaw to the nearest 90° so its edges are
@@ -900,7 +967,7 @@ def arrange_chair_group(placements, cam, scene: Path, room_w: float,
                   f"yaw {np.degrees(yaw):.0f}° → {np.degrees(snapped):.0f}°")
     # size_m is semantic (width across the front).  When the mesh's front is
     # its local X, the width lies on local Z — swap before rotating, or the
-    # table's long side comes out on the wrong world axis (living_room_01:
+    # table's long side comes out on the wrong world axis (e.g.
     # chairs seated at the table ENDS instead of its long sides).
     _lf_t = np.asarray(table.get("_local_front", [0, 0, 1]), float)
     _mx, _mz = (td, tw) if abs(_lf_t[0]) > abs(_lf_t[2]) else (tw, td)
@@ -912,8 +979,8 @@ def arrange_chair_group(placements, cam, scene: Path, room_w: float,
     # blob-drop / IoU-dedup above can over-cull a real short-end chair when it is
     # seen edge-on (looks "flat") or sits behind a long-side chair (boxes overlap
     # → looks like a duplicate). If a short end is otherwise EMPTY and a dropped
-    # candidate back-projects near it, restore it (006375: idx9 right end seen
-    # edge-on, idx12 left end behind the front chair). 005440-style true
+    # candidate back-projects near it, restore it (e.g. one end chair seen
+    # edge-on, the other behind the front chair). True
     # duplicates sit on an already-occupied LONG side → never restored here.
     if "_dropped_chairs" in dir() and _dropped_chairs and not is_round:
         ends = ([np.array([tc[0] - hx, tc[1]]), np.array([tc[0] + hx, tc[1]])]
@@ -942,15 +1009,15 @@ def arrange_chair_group(placements, cam, scene: Path, room_w: float,
         # Pass 2 (symmetric completion): exactly ONE short end ended up filled, the
         # OPPOSITE is still empty, the set is already substantial (>=4 chairs), and a
         # dropped candidate remains → that leftover is the symmetric partner whose
-        # base was mis-back-projected toward the filled end (006375: idx9 detected
+        # base was mis-back-projected toward the filled end (e.g. one detected
         # edge-on). Place it at the empty end so the set completes to 2+2+1+1.
-        # Guarded so a true-duplicate drop on a 2-chair desk (005440) never fires:
+        # Guarded so a true-duplicate drop on a 2-chair desk never fires:
         # there NO short end is filled, so _filled==0.
         _empty = [e for e in ends if _end_empty(e)]
         _filled = len(ends) - len(_empty)
         # Only resurrect a REAL chair for symmetric completion — never a blob-dropped
         # FALSE detection. A 2+2-on-opposite-sides set (short ends empty) must stay 4
-        # chairs; resurrecting a flat/symmetric blob turned 003847 into a phantom 5th
+        # chairs; resurrecting a flat/symmetric blob turned a 4-chair set into a phantom 5th
         # chair (2-1-1-1). Dedup-dropped chairs are real (detected twice) and pass
         # _is_real_chair; blob-dropped ones fail it and are excluded here.
         _real_dropped = [d for d in _dropped_chairs if _is_real_chair(d)]
@@ -986,14 +1053,13 @@ def arrange_chair_group(placements, cam, scene: Path, room_w: float,
 
     valid = [c for c in chairs if c.get("glb_path") and Path(c["glb_path"]).exists()]
     # A footstool / round stool / pouf / ottoman is NOT a chair: its mesh has no
-    # backrest, so it must never become the shared chair representative (008868: the
+    # backrest, so it must never become the shared chair representative (once the
     # whole set rendered as tiny round stools because inpaint_05_footstool won the
     # vote). Exclude stool-type meshes from the representative pool (keep them only
     # if there is genuinely nothing else).
     def _is_stool_mesh(c):
-        g = str(c.get("glb_path", "")).lower()
-        t = str(c.get("type", "")).lower()
-        return any(k in g or k in t for k in ("stool", "footstool", "pouf", "ottoman"))
+        # backless seat: looks the same from every side
+        return trait(_type(c), "no_clear_front")
     valid = [c for c in valid if not _is_stool_mesh(c)] or valid
     if valid:
         # Representative = a REAL chair: it must have a detectable BACKREST
@@ -1094,13 +1160,13 @@ def arrange_chair_group(placements, cam, scene: Path, room_w: float,
     n = len(chairs)
     # ── Reconcile chair COUNT to the VLM's read of the REF photo ──────────────
     # The detection count (after dedup/blob-drop/recovery) is unstable run-to-run
-    # (008868: 4→3→2). Trust the VLM's direct count of chairs in the reference
+    # (e.g. 4→3→2). Trust the VLM's direct count of chairs in the reference
     # instead: trim extras (keep the clearest by bbox) or CLONE a chair into the
     # missing seats (the clones inherit the already-unified representative mesh, so
     # an occluded/merged 4th chair is filled rather than lost).
     _vn = _vlm_count_chairs(scene) if use_vlm else None
     if _vn and _vn != n and not is_round:
-        # The single count is unstable (living_room_01: 4, 3, 4 for a photo
+        # The single count is unstable (e.g. 4, 3, 4 for a photo
         # with 2 chairs).  Changing the detected set needs a second, agreeing read.
         _vn2 = _vlm_count_chairs(scene)
         if _vn2 != _vn:
@@ -1128,7 +1194,7 @@ def arrange_chair_group(placements, cam, scene: Path, room_w: float,
     # dining-chair depth: the raw meshes are frequently oversized BEFORE the
     # per-type scale-clamp shrinks them at render time, so using the raw depth
     # parks the chair too far out and leaves a phantom gap once it shrinks
-    # (004286 chairs looked stranded). 0.52 m ≈ a real chair's seat depth.
+    # (chairs looked stranded). 0.52 m ≈ a real chair's seat depth.
     cd = float(np.clip(np.median([float(c.get("size_m", {}).get("depth_m", 0.55))
                                   for c in chairs]) or 0.55, 0.40, 0.52))
     arr = _vlm_chair_arrangement(table, chairs, scene, room_w, room_d, is_round) \
@@ -1140,7 +1206,7 @@ def arrange_chair_group(placements, cam, scene: Path, room_w: float,
     # (square style, each pair facing across the table) even when the table is
     # round; only 5+ chairs ring a round table radially. Pick the side pair
     # (front/back vs left/right) that is OPEN — clear of walls — so a table near a
-    # wall (e.g. 004286 against the left wall) seats its chairs on the free axis.
+    # wall (e.g. against the left wall) seats its chairs on the free axis.
     # 2 chairs → one on each of two OPPOSITE open sides (facing across); 4 chairs
     # → 2 per side on two opposite open sides. (6+ chairs use _default_sides, which
     # gives 2+2 on the long sides + 1 on each short end.)
@@ -1153,7 +1219,7 @@ def arrange_chair_group(placements, cam, scene: Path, room_w: float,
     # Use WORLD half-extents (hx, hz — already rotation-aware) to pick the long
     # side, NOT the local size_m (tw/td): a rotated table's local long axis isn't
     # its world long axis, which put chairs on the SHORT world side and shrank
-    # them to it (008868: chairs scaled to 0.26 m). Chairs on front/back run along
+    # them to it (e.g. chairs scaled to 0.26 m). Chairs on front/back run along
     # X → that's the long side when hx >= hz.
     _force_long_is_z = (hx >= hz)
     if force_pairs:
@@ -1263,14 +1329,12 @@ def arrange_chair_group(placements, cam, scene: Path, room_w: float,
             _cap = {s_: (max(1, int((2.0 * (hx if s_ in ("front", "back") else hz)) // 0.55)))
                     for s_ in _side_lists}
             # Banquette: table pulled up to a sofa/bench → that side is the
-            # bench; chairs belong on the opposite LONG side (living_room_01:
+            # bench; chairs belong on the opposite LONG side (e.g.
             # both chairs across from the sofa), overflow onto the ends.
             _opp = {"left": "right", "right": "left", "front": "back", "back": "front"}
             _bench_side = None
             for o in _others:
-                _t = str(o.get("type", "")).lower()
-                if not any(k in _t for k in ("sofa", "couch", "loveseat", "sectional",
-                                             "bench", "banquette")):
+                if not trait(_type(o), "multi_seat"):
                     continue
                 _ab = _aabb(o)
                 if _ab is None:
@@ -1300,7 +1364,7 @@ def arrange_chair_group(placements, cam, scene: Path, room_w: float,
                 print(f"[chair_group] banquette: {_bs} side is the seat (gap "
                       f"{_bench_side[1]:.2f}m) → real chairs on {_cs}")
                 # clones may only go opposite the bench — never on the table's
-                # ends (living_room_01 run 8: a cloned chair at the near end
+                # ends (e.g. a cloned chair at the near end
                 # that the photo doesn't have); a clone with no seat is dropped
                 _order = [_cs]
             else:
@@ -1430,19 +1494,20 @@ def apply(placements, cam, scene: Path, room_w: float, room_d: float,
         # No layout/seating/collision pass may teleport a FREE-STANDING object far
         # from where its segmentation mask placed it (the silhouette is authority).
         # anchor_group/collision/VLM rounds were silently relocating pieces — a left
-        # lounge chair to the far right (005476), and tall objects (plant, shelf)
+        # lounge chair to the far right, and tall objects (plant, shelf)
         # off their silhouette. Snap any centre/free-standing piece that drifted
         # > _SIL_MAXDEV from its _mask_origin_xz back to the mask spot.
         # Centre pieces: snap BOTH axes back to the mask. Wall-flush pieces
         # (back/left/right): keep the wall-perpendicular snap but clamp the
         # ALONG-wall coordinate to the mask, so a cabinet/shelf can't drift along
-        # its wall into a corner (005241). Exempt: dining set (restored above) and
+        # its wall into a corner. Exempt: dining set (restored above) and
         # TABLES (a coffee/side table is intentionally anchored beside/in-front-of
         # seating by anchor_group).
         _SIL_MAXDEV = 1.0
-        _TABLE_T = ("coffee_table", "cocktail_table", "side_table", "end_table",
-                    "console_table", "nesting", "dining_table", "round_table",
-                    "pedestal_table")
+        def _is_anchored_table(t):
+            # any table except a wall desk
+            return trait(t, "table") and not (trait(t, "chairs_tuck_under")
+                                              and trait(t, "against_wall"))
         _snapped = 0
         for o in placements:
             if o.get("is_carpet") or o.get("wall_mounted"):
@@ -1450,7 +1515,7 @@ def apply(placements, cam, scene: Path, room_w: float, room_d: float,
             if o.get("_dining_target_xz") is not None or o.get("_anchor_target_xz") is not None:
                 continue
             _ot = str(o.get("type", "")).lower().replace("-", "_")
-            if any(k in _ot for k in _TABLE_T):   # tables are intentionally anchored
+            if _is_anchored_table(_ot):   # tables are intentionally anchored
                 continue
             mo = o.get("_mask_origin_xz")
             if mo is None:
@@ -1482,13 +1547,14 @@ def apply(placements, cam, scene: Path, room_w: float, room_d: float,
 
         # ── Final de-collision: free-standing floor object embedded in a seat ──
         # A tall floor object whose BASE is occluded by a sofa/bed back-projects
-        # its silhouette INTO the seat footprint (006476: a floor plant landing in
+        # its silhouette INTO the seat footprint (e.g. a floor plant landing in
         # the sofa cushions), and the silhouette clamp above re-pins it there. Last
         # pass: if such an object's CENTER sits INSIDE a seat footprint (genuinely
         # embedded — not a nightstand/ottoman merely touching an edge), slide it to
         # the seat edge its MASK BOX overflows (else nearest in-bounds edge). The
         # exit is kept in-bounds so the downstream bounds_clamp won't pull it back.
-        _SEAT_T = ("sofa", "couch", "sectional", "loveseat", "settee", "bed", "daybed")
+        def _is_seat(t):
+            return _is_sofa(t) or trait(t, "bed")
         def _aabb_xz(o):
             sz = o.get("size_m") or {}
             w = float(sz.get("width_m", 0)); d = float(sz.get("depth_m", 0))
@@ -1503,16 +1569,18 @@ def apply(placements, cam, scene: Path, room_w: float, room_d: float,
             x = float(o["position_m"][0]); z = float(o["position_m"][2])
             return [x - hw, z - hd, x + hw, z + hd, hw, hd]
         _seats = [o for o in placements
-                  if any(k in str(o.get("type", "")).lower() for k in _SEAT_T)
+                  if _is_seat(_type(o))
                   and _aabb_xz(o) is not None]
         for o in placements:
             if o.get("is_carpet") or o.get("wall_mounted"):
                 continue
             _ot = str(o.get("type", "")).lower().replace("-", "_")
-            if any(k in _ot for k in _SEAT_T) or any(k in _ot for k in _TABLE_T):
+            if _is_seat(_ot) or _is_anchored_table(_ot):
                 continue
-            if "nightstand" in _ot or "bedside" in _ot or "ottoman" in _ot:
-                continue   # these legitimately abut a seat
+            if trait(_ot, "small_side_table") or (
+                    trait(_ot, "seating") and trait(_ot, "no_clear_front")
+                    and trait(_ot, "upholstered")):
+                continue   # bedside tables / ottomans legitimately abut a seat
             if o.get("_dining_target_xz") is not None:
                 continue
             oa = _aabb_xz(o)
@@ -1530,7 +1598,7 @@ def apply(placements, cam, scene: Path, room_w: float, room_d: float,
                 # scale-clamped smaller later; at THIS stage they can be transiently
                 # oversized, which wrongly rejects the beside-the-seat exit. Use a
                 # capped effective half-extent so a narrow object can still tuck
-                # against the wall beside the seat (006476 plant → right of armrest).
+                # against the wall beside the seat (e.g. a plant to the right of an armrest).
                 ehw = min(oa[4], 0.5); ehd = min(oa[5], 0.5)
                 def _exit(side):
                     if side == "right":

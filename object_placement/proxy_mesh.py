@@ -15,6 +15,8 @@ from pathlib import Path
 
 import numpy as np
 
+from object_placement.object_traits import any_trait, trait, typical_size_m
+
 
 def _box(w, h, d, x=0.0, y=0.0, z=0.0):
     import trimesh
@@ -147,37 +149,56 @@ def _books():
     return [_box(0.04, 0.24, 0.17, x=-0.1 + 0.045 * i, y=0.12) for i in range(5)]
 
 
-_RULES = [  # (keywords, builder) — first match wins
-    (("sofa", "couch", "loveseat"), _sofa),
-    (("armchair", "lounge chair"), _armchair),
-    (("stool",), _stool),
-    (("chair",), _chair),
-    (("bed",), _bed),
-    (("bathtub", "bath tub", "tub"), _bathtub),
-    (("curtain rod", "rod", "rail", "towel rack", "towel bar"), lambda: [_box(1.4, 0.04, 0.04, y=0.02)]),
-    (("toilet paper", "paper roll", "paper holder"), _cylinder_obj),
-    (("toilet",), _toilet),
-    (("sink", "basin"), _sink),
-    (("pendant", "chandelier", "ceiling lamp", "ceiling light"), _pendant),
-    (("table lamp", "desk lamp"), _table_lamp),
-    (("floor lamp", "lamp"), _lamp),
-    (("small plant", "small potted", "succulent"), _small_plant),
-    (("plant", "palm", "cactus", "tree", "flower"), _plant),
-    (("coffee table", "side table", "end table", "nightstand", "ottoman"), _low_table),
-    (("table", "desk", "console", "counter"), _table),
-    (("bookcase", "bookshelf", "shelf", "shelving"), _shelf),
-    (("cabinet", "vanity", "dresser", "sideboard", "stand", "drawer", "wardrobe", "chest"), _cabinet),
-    (("tv", "television", "monitor", "screen"), _tv),
-    (("book",), _books),
-    (("picture", "frame", "art", "painting", "mirror", "poster", "towel", "curtain"), _flat),
-    (("vase", "bottle", "can", "cup", "mug", "jar", "bin", "basket", "candle", "bowl", "pot"), _cylinder_obj),
+def _kw(*keys):
+    """Label contains one of these words (shapes no trait tells apart)."""
+    return lambda n: any(re.search(rf"\b{re.escape(k)}", n) for k in keys)
+
+
+def _lamp_h(lo, hi):
+    """A light source whose typical height is in [lo, hi) metres."""
+    def test(n):
+        if not trait(n, "light_source"):
+            return False
+        sz = typical_size_m(n)
+        h = sz[2] if sz else 1.5
+        return lo <= h < hi
+    return test
+
+
+_RULES = [  # (test on the label, builder) — first match wins
+    (lambda n: trait(n, "multi_seat"), _sofa),
+    # an upholstered seat with arms is armchair-shaped; a seat with no back stool-shaped
+    (lambda n: trait(n, "seating") and trait(n, "has_arms") and trait(n, "upholstered"), _armchair),
+    (lambda n: trait(n, "seating") and trait(n, "backless_seat"), _stool),
+    (lambda n: trait(n, "seating"), _chair),
+    (lambda n: trait(n, "bed"), _bed),
+    (lambda n: trait(n, "open_vessel"), _bathtub),
+    (_kw("curtain rod", "rod", "rail", "towel rack", "towel bar"), lambda: [_box(1.4, 0.04, 0.04, y=0.02)]),
+    (_kw("toilet paper", "paper roll", "paper holder"), _cylinder_obj),
+    (_kw("toilet"), _toilet),
+    (_kw("sink", "basin"), _sink),
+    (lambda n: trait(n, "light_source") and trait(n, "ceiling_mounted"), _pendant),
+    (_lamp_h(0.3, 1.0), _table_lamp),
+    (_lamp_h(1.0, 1e9), _lamp),
+    # a plant whose typical height is under 0.4 m (a succulent, a small pot) gets
+    # the small shape; the proxy is only a stand-in, so a rough cut is enough
+    (lambda n: trait(n, "plant") and (typical_size_m(n) or (0, 0, 1.0))[2] < 0.4, _small_plant),
+    (lambda n: trait(n, "plant"), _plant),
+    (lambda n: trait(n, "low_table") or trait(n, "small_side_table"), _low_table),
+    (lambda n: trait(n, "table"), _table),
+    (lambda n: trait(n, "open_shelving"), _shelf),
+    (lambda n: trait(n, "storage_box"), _cabinet),
+    (lambda n: trait(n, "screen"), _tv),
+    (_kw("book"), _books),
+    (lambda n: any_trait(n, "flat_on_wall", "framed_art", "window_covering"), _flat),
+    (lambda n: trait(n, "small_decor") and trait(n, "no_clear_front"), _cylinder_obj),
 ]
 
 
 def _builder(name: str):
     n = name.lower().replace("_", " ")
-    for keys, fn in _RULES:
-        if any(re.search(rf"\b{re.escape(k)}", n) for k in keys):
+    for test, fn in _RULES:
+        if test(n):
             return fn
     return lambda: [_box(0.5, 0.5, 0.5, y=0.25)]
 

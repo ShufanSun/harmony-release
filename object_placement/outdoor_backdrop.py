@@ -1,4 +1,4 @@
-"""Outdoor buildings as facades (12-18, outdoor mode only).
+"""Outdoor buildings as facades (outdoor mode only).
 
 Each building the segmenter put in the "background" level becomes one vertical
 facade at its measured depth, textured from the photo:

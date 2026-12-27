@@ -29,6 +29,8 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
+from object_placement.object_traits import trait
+
 
 NEAR_CLIP = 0.05   # metres — skip vertices behind this distance from camera
 EPS       = 0.005  # metres inward from wall so mesh sits inside the hole
@@ -397,7 +399,10 @@ def _rasterize_vc_tri(
     p0, p1, p2 = pts[0, :2], pts[1, :2], pts[2, :2]
     v0 = p1 - p0;  v1 = p2 - p0
     denom = float(v0[0]*v1[1] - v0[1]*v1[0])
-    if abs(denom) < 0.5:
+    # Only a degenerate (zero-area) triangle is skipped.  A dense mesh of a small
+    # object is almost all sub-pixel triangles: skipping those (the old < 0.5 px²
+    # cut) drew such an object as nothing at all.
+    if abs(denom) < 1e-9:
         return
 
     ys, xs = np.mgrid[ymin:ymax+1, xmin:xmax+1]
@@ -407,6 +412,18 @@ def _rasterize_vc_tri(
     t  = (qy * v0[0] - qx * v0[1]) / denom
     inside = (s >= 0) & (t >= 0) & (s + t <= 1.0)
     if not inside.any():
+        # A triangle smaller than a pixel may cover no pixel centre: it still
+        # lands on the pixel under its centroid.
+        if abs(denom) >= 2.0:
+            return
+        cx, cy = pts[:, 0].mean(), pts[:, 1].mean()
+        pxc, pyc = int(np.floor(cx + 0.5)), int(np.floor(cy + 0.5))
+        if not (0 <= pxc < W and 0 <= pyc < H):
+            return
+        zc = float(pts[:, 2].mean())
+        if zc < zbuf[pyc, pxc]:
+            buf[pyc, pxc] = colors.astype(np.float32).mean(axis=0).clip(0, 255).astype(np.uint8)
+            zbuf[pyc, pxc] = zc
         return
 
     pxi = xs.ravel()[inside].astype(np.int32)
@@ -567,7 +584,7 @@ def _match_and_save_placements(
 
     candidates = [
         s for s in segments
-        if s.get("type") in ("window", "door") and _glb_exists(s)
+        if trait(s.get("type"), "wall_opening") and _glb_exists(s)
     ]
     print(f"[fill_openings] {len(candidates)} window/door segment(s) with GLB available")
 
@@ -877,7 +894,7 @@ def _refine_and_rebuild(
         if seg_results_path.exists():
             curtain_segs = [
                 s for s in json.loads(seg_results_path.read_text()).get("segments", [])
-                if s.get("type") == "curtain" and s.get("box_px")
+                if trait(s.get("type", ""), "window_covering") and s.get("box_px")
             ]
             W_r   = float(room.get("floor_width_m",    5.0))
             D_r   = float(room.get("floor_depth_m",    4.0))

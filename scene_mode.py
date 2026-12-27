@@ -1,4 +1,4 @@
-"""Indoor / outdoor scene mode (12-18).
+"""Indoor / outdoor scene mode.
 
 Outdoor mode (a parking lot, street, courtyard) keeps only a ground plane: no walls,
 no ceiling, and metric scale comes from the relative sizes of objects in the image,

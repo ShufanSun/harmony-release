@@ -8,7 +8,7 @@ Step 2: Take the floor description + reference image → Qwen Image Edit
 
 Usage
 -----
-    python -m Qwen.texture_refine data/indoor_images/office4.png [--out outputs/textures]
+    python -m Qwen.texture_refine path/to/room.png [--out outputs/textures]
 """
 
 from __future__ import annotations
@@ -136,7 +136,7 @@ def generate_all_textures(
     ref_image_path: str | Path,
     surfaces: dict[str, str],       # surface -> VLM description
     out_dir: str | Path,
-    stem: str,                       # filename prefix, e.g. "office4"
+    stem: str,                       # filename prefix, e.g. "my_room"
     size: int = 1024,
 ) -> dict[str, Path]:
     """

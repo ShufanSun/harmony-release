@@ -25,6 +25,7 @@ available as a fallback.
 from __future__ import annotations
 
 import json
+from object_placement.object_traits import label_from_filename, trait
 import os
 from pathlib import Path
 
@@ -84,6 +85,20 @@ def _room_dims(out_dir: Path) -> dict:
             dims["height_m"] = float(
                 room.get("ceiling_height_m")
                 or sub.get("height_m") or sub.get("height") or 2.6)
+        except Exception:
+            pass
+    # walls.obj is the room as built (room_scale and the ceiling guard change it,
+    # floorplan_analysis.json can predate both; previews could be drawn
+    # 5.95 x 4.64 x 2.80 m around a 3.76 x 2.78 x 1.67 m room)
+    wo = out_dir / "walls.obj"
+    if wo.exists():
+        try:
+            v = np.array([[float(x) for x in l.split()[1:4]]
+                          for l in wo.read_text().splitlines() if l.startswith("v ")])
+            ext = v.max(0) - v.min(0)
+            if (ext > 0.5).all():
+                dims = {"width_m": float(ext[0]), "depth_m": float(ext[2]),
+                        "height_m": float(ext[1])}
         except Exception:
             pass
     return dims
@@ -285,7 +300,7 @@ def _add_wall_mounted(scene, out_dir: Path) -> int:
     n = 0
     for entry in entries:
         glb_name = entry.get("glb_file") or ""
-        is_window = "window" in glb_name.lower()
+        is_window = trait(entry.get("type") or label_from_filename(glb_name), "glazed")
         glb_path = out_dir / "wall_mounted" / "objects" / glb_name
         if not glb_path.exists():
             continue
@@ -514,6 +529,11 @@ def render(output_dir: str | Path, lights: dict, sources: list[dict],
                 break
     if not scene_glb_loaded:
         print("[pyrender] no furniture/decoration scene GLB found — room will be empty")
+    # ceiling fixtures: the VLM tunes their light from these previews, and they were
+    # never in them (the fixtures' GLB holds only the fixtures)
+    _cg = out_dir / "ceiling" / "scene_with_ceiling.glb"
+    if _cg.exists() and _add_glb(scene, _cg):
+        print("[pyrender] attached ceiling fixtures")
 
     # ── Camera ──
     hfov_rad = np.radians(float(camera_dict["hfov_deg"]))

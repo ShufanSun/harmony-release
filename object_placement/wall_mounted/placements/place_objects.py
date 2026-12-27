@@ -15,7 +15,7 @@ Pipeline per object:
 Usage:
     python -m object_placement.wall_mounted.placements.place_objects \\
         --output-dir  outputs/20260331_031530 \\
-        --image       data/indoor_images/living_room9.jpg \\
+        --image       data/indoor_images/my_room.jpg \\
         --types       art          # comma-separated, default: art
         --render-only              # re-render existing OBJ without re-placing
 """
@@ -52,6 +52,7 @@ VLM_API_URL = os.environ.get("VLM_API_URL", "http://localhost:8080/v1/chat/compl
 
 # Route VLM chat through the shared backend router (Qwen local / gpt-5.5 NVIDIA).
 from object_placement.vlm_backend import vlm_post as _vlm_post
+from object_placement.object_traits import trait, any_trait, typical_size_m, label_from_filename
 
 # Multiplicative pad applied to the silhouette extents when snapping a
 # window plane.  The window inpaint silhouette is often shrunk by occluders
@@ -61,21 +62,38 @@ from object_placement.vlm_backend import vlm_post as _vlm_post
 _WINDOW_SNAP_SCALE = float(os.environ.get("WINDOW_SNAP_SCALE", "1.3"))
 
 
-# ── type defaults (used when VLM is unavailable) ──────────────────────────────
-_TYPE_DEFAULTS: dict[str, dict] = {
-    "art":      dict(width_m=0.60, height_m=0.50, depth_m=0.03),
-    "mirror":   dict(width_m=0.60, height_m=0.90, depth_m=0.05),
-    "tv":       dict(width_m=1.20, height_m=0.70, depth_m=0.08),
-    "shelf":    dict(width_m=1.00, height_m=0.04, depth_m=0.30),
-    "cabinet":  dict(width_m=0.80, height_m=1.20, depth_m=0.35),
-    "window":   dict(width_m=1.20, height_m=1.00, depth_m=0.05),
-    "door":     dict(width_m=0.90, height_m=2.10, depth_m=0.05),
-    "clock":    dict(width_m=0.30, height_m=0.30, depth_m=0.05),
-    "light":    dict(width_m=0.20, height_m=0.40, depth_m=0.20),
-    "radiator": dict(width_m=0.80, height_m=0.60, depth_m=0.10),
-    "curtain":  dict(width_m=1.00, height_m=2.20, depth_m=0.05),
-    "other":    dict(width_m=0.40, height_m=0.40, depth_m=0.05),
-}
+# ── object kinds, from VLM-decided traits ────────────────────────────────────
+def _is_opening(t) -> bool:
+    """An opening in the wall (window, door, …)."""
+    return trait(t, "wall_opening")
+
+
+def _is_plane(t) -> bool:
+    """Built as a flat textured plane (same rule as object_generation._is_flat_wall).
+    Mirrors and screens stay 3D: a mirror's frame and a TV's body have depth and
+    reflect light, which a photo-textured plane cannot show."""
+    return (any_trait(t, "wall_opening", "flat_on_wall", "framed_art")
+            and not any_trait(t, "mirror", "screen"))
+
+
+def _is_flat(t) -> bool:
+    """Flat against the wall: a plane, or a hanging window covering."""
+    return _is_plane(t) or trait(t, "window_covering")
+
+
+# ── size defaults (used when VLM is unavailable) ──────────────────────────────
+_GENERIC_DEFAULTS = dict(width_m=0.40, height_m=0.40, depth_m=0.05)
+
+
+def _type_defaults(t) -> dict:
+    """Fallback width/height/depth from the object's typical size; flat things stay thin."""
+    sz = typical_size_m(t)
+    if not sz:
+        return dict(_GENERIC_DEFAULTS)
+    w, d, h = (max(float(v), 0.01) for v in sz)
+    if _is_flat(t):
+        d = min(d, 0.05)
+    return dict(width_m=w, height_m=h, depth_m=d)
 
 _VLM_SIZE_PROMPT = """\
 You are analyzing a wall-mounted object in an interior photograph.
@@ -239,12 +257,12 @@ def _is_wall_mounted_vlm(
     x1, y1, x2, y2 = seg["box_px"]
     obj_type = seg.get("type", "other")
 
-    # Types that are inherently wall-mounted — skip the check to save time
-    ALWAYS_WALL = {"window", "door", "art", "photo", "mirror", "clock", "tv",
-                   "curtain", "blind", "shutter"}
-    # NOTE: "light" is intentionally NOT in ALWAYS_WALL — wall sconces are
+    # Inherently wall-hung kinds (openings, flat wall pieces, window coverings,
+    # screens) — skip the check to save time.
+    # NOTE: light sources are intentionally NOT short-circuited — wall sconces are
     # wall-mounted but floor lamps / table lamps are not.  Let the VLM decide.
-    if obj_type in ALWAYS_WALL:
+    if any_trait(obj_type, "wall_opening", "flat_on_wall", "framed_art",
+                 "window_covering", "screen"):
         return True
 
     prompt = _VLM_WALL_MOUNTED_PROMPT.format(
@@ -282,11 +300,11 @@ def _is_wall_mounted_vlm(
     # a wall sconce and a desk/table lamp is high, and a wrong "yes" produces
     # a lamp floating on an empty wall — much worse than dropping it.  For
     # other ambiguous types (shelf, cabinet, radiator) the same logic holds.
-    # Only types in ALWAYS_WALL above short-circuit to True before reaching
-    # this VLM call.
-    _FAIL_CLOSED = {"light", "lamp", "sconce", "shelf", "cabinet",
-                    "radiator", "other"}
-    if obj_type in _FAIL_CLOSED:
+    # Only the inherently wall-hung kinds above short-circuit to True before
+    # reaching this VLM call.  Fail closed for light sources, storage and
+    # shelving (things that also stand on floors/furniture) and unknown objects.
+    if obj_type == "other" or any_trait(obj_type, "light_source", "storage_box",
+                                        "holds_items"):
         print(f"  [wall_check] {obj_type}: VLM unavailable — fail-closed "
               f"(rejecting as wall-mounted)")
         return False
@@ -672,12 +690,12 @@ def estimate_size_from_mask(
         w_comp = 1.0                        # fallback: assume face-on
 
     physical_w = pixel_w / (w_comp * fx) * Z_c
-    depth_def  = _TYPE_DEFAULTS.get(obj_type, _TYPE_DEFAULTS["other"])["depth_m"]
+    depth_def  = _type_defaults(obj_type)["depth_m"]
 
     result = dict(width_m=round(physical_w, 3), depth_m=depth_def)
 
     # ── Height: full floor-to-top for curtains (bottom often occluded) ─────────
-    if obj_type in ("curtain", "door") and cy is not None:
+    if trait(obj_type, "reaches_floor") and cy is not None:
         top_pixel_y  = float(ys.min())
         # World y of curtain top using perspective + tilt
         top_world_y  = pos[1] + (cy - top_pixel_y) / fx * Z_c + tilt_tan * Z_c
@@ -698,7 +716,7 @@ def estimate_size_from_mask(
         # rebuild from the mask's aspect ratio anchored to the type default so a
         # mirror stays mirror-sized. Width uses the same rebuild (both dims are
         # unreliable at grazing angles).
-        _defs     = _TYPE_DEFAULTS.get(obj_type, _TYPE_DEFAULTS["other"])
+        _defs     = _type_defaults(obj_type)
         _mask_asp = pixel_h / max(pixel_w, 1.0)                 # h/w of the mask
         _phys_asp = physical_h / max(physical_w, 1e-3)
         _too_small = max(physical_w, physical_h) < 0.30
@@ -783,7 +801,7 @@ def estimate_size_vlm(
     except Exception as e:
         print(f"  [vlm] call failed: {e}")
 
-    fb = dict(_TYPE_DEFAULTS.get(obj_type, _TYPE_DEFAULTS["other"]))
+    fb = dict(_type_defaults(obj_type))
     print(f"  [vlm] fallback for {obj_type}: {fb}")
     return fb
 
@@ -2065,7 +2083,7 @@ def _transform_glb_to_wall(
             # follows via the uniform in-plane scale below.  force_upright is
             # only True for window/door planes.
             _wf = os.environ.get("SCENEWEAVE_WINDOW_FULL")
-            if _wf and "window" in Path(glb_path).stem.lower():
+            if _wf and trait(label_from_filename(glb_path), "glazed"):
                 _full_h = float(room.get("ceiling_height_m", 2.7)) * float(_wf)
                 if _full_h > _th:
                     print(f"  [place] WINDOW_FULL override: target height "
@@ -2631,14 +2649,14 @@ def run(
             if mask_size is not None:
                 size = mask_size
                 # Always override depth for flat objects
-                if obj_type in ("window", "door", "curtain"):
-                    size["depth_m"] = _TYPE_DEFAULTS.get(obj_type, {}).get("depth_m", 0.05)
+                if any_trait(obj_type, "wall_opening", "window_covering"):
+                    size["depth_m"] = _type_defaults(obj_type)["depth_m"]
             else:
                 size = {
                     "height_m": init["object_height_m"],
                     "width_m":  init["object_height_m"] * 1.2,
-                    "depth_m":  _TYPE_DEFAULTS.get(obj_type, {}).get("depth_m", 0.05)
-                              if obj_type in ("window", "door", "curtain")
+                    "depth_m":  _type_defaults(obj_type)["depth_m"]
+                              if any_trait(obj_type, "wall_opening", "window_covering")
                               else init["object_height_m"] * 0.4,
                 }
             # Apply mask-derived center_y; keep geometry lateral position
@@ -2710,8 +2728,7 @@ def run(
             # flip_z=True (the 3D generator: near/visible face is min-Z; snap puts min-Z at wall,
             # so flip_z=True brings the visible face to face the room).  Only use the
             # VLM to refine flip_y and flip_x; leave flip_z at its default for flat types.
-            _is_flat = obj_type in ("window", "door", "curtain",
-                                    "art", "frame", "painting")
+            _is_flat_obj = _is_flat(obj_type)
 
             # ── Per-segment manual orient override ──────────────────────
             # When the VLM picks the wrong panel for a particular GLB, set
@@ -2735,7 +2752,7 @@ def run(
                       f"yaw_off={front_yaw_offset}° (skipping VLM)")
             elif use_vlm:
                 # Step A: 4-direction front-face check — authoritative flip_z for 3D objects.
-                if not _is_flat:
+                if not _is_flat_obj:
                     ff = _vlm_front_face_check(glb_path, ref_for_orient, obj_type)
                     if ff is not None:
                         orient["flip_z"]  = ff["flip_z"]
@@ -2748,7 +2765,7 @@ def run(
                 if vlm_orient is not None:
                     orient["flip_y"] = vlm_orient["flip_y"]
                     orient["flip_x"] = vlm_orient.get("flip_x", False)
-                    if not _is_flat and front_face_flip_z is None:
+                    if not _is_flat_obj and front_face_flip_z is None:
                         orient["flip_z"] = vlm_orient["flip_z"]
                     # For flat objects: keep default flip_z=True (the generator's convention)
                 elif idx in _existing_placements:
@@ -2803,7 +2820,7 @@ def run(
             # mutation is more direct and robust.
 
         # Window/door plane GLBs are Y-up — override VLM flip_y/flip_x and save back.
-        if obj_type in ("window", "door"):
+        if _is_opening(obj_type):
             orient = dict(orient)
             orient["flip_y"] = False
             orient["flip_x"] = False
@@ -2829,11 +2846,10 @@ def run(
                 # Flat wall-hung types use SVD+flatten path (detilt=False):
                 # windows, doors, curtains, art, frames, paintings.
                 # Mirrors have framed depth → use 3D OBB path (detilt=True).
-                detilt=(obj_type not in ("window", "door", "curtain",
-                                         "art", "frame", "painting")),
-                skip_obb_swap=(obj_type in ("window", "door")),
-                force_upright=(obj_type in ("window", "door")),
-                force_floor=(obj_type == "door"),
+                detilt=not _is_flat(obj_type),
+                skip_obb_swap=_is_opening(obj_type),
+                force_upright=_is_opening(obj_type),
+                force_floor=(trait(obj_type, "wall_opening") and trait(obj_type, "reaches_floor")),
             )
         if result is None:
             print("  [place] transform failed — skipping")
@@ -2879,8 +2895,7 @@ def run(
         # the object end-to-end against the wall — same as run_corner_based().
         # 3D objects (lights, cabinets, shelves) naturally protrude from the
         # wall; that protrusion is NOT tilt — cap correction to 3° for them.
-        _flat_types = ("window", "door", "curtain", "art", "frame", "painting")
-        _tilt_cap   = None if obj_type in _flat_types else 3.0
+        _tilt_cap   = None if _is_flat(obj_type) else 3.0
         verts, tilt_theta_deg = _apply_tilt_correction(
             verts, wall, obj_type, W_m, D_m, max_theta_deg=_tilt_cap)
 
@@ -2946,7 +2961,7 @@ def run(
     # if mirrored, set flip_x=True on its orientation, re-save the JSON,
     # and re-render.
     _art_segs = [(_i, _p) for _i, _p in enumerate(placements)
-                 if _p.get("type") in ("art", "painting", "frame")]
+                 if trait(_p.get("type"), "framed_art")]
     if _art_segs and render_path and Path(render_path).exists():
         _any_flipped = False
         for _i, _p in _art_segs:
@@ -3136,7 +3151,7 @@ def _render_objects(
     """
     out_path = str(place_dir / "render_objects_placed.png")
 
-    placing_openings = any(p.get("type") in ("window", "door") for p in placements)
+    placing_openings = any(_is_opening(p.get("type")) for p in placements)
     openings_render  = place_dir / "render_openings_filled.png"
 
     if not placing_openings and openings_render.exists():
@@ -3206,7 +3221,7 @@ def _apply_tilt_correction(
     """
     na        = 2 if wall in ("back", "front") else 0
     ya        = 1
-    is_window = obj_type in ("window", "door")
+    is_window = _is_opening(obj_type)
 
     if wall in ("back", "left"):
         wall_plane   = 0.0
@@ -3307,10 +3322,9 @@ def _overlay_glbs(
 
     # Render order: windows/doors first (flush on wall) so overlapping objects
     # (curtains, art) are drawn on top and correctly occlude them via z-buffer.
-    _PLANE_TYPES = {"window", "door"}
     placements = (
-        [p for p in placements if p.get("type") in _PLANE_TYPES] +
-        [p for p in placements if p.get("type") not in _PLANE_TYPES]
+        [p for p in placements if _is_opening(p.get("type"))] +
+        [p for p in placements if not _is_opening(p.get("type"))]
     )
 
     for p in placements:
@@ -3323,17 +3337,16 @@ def _overlay_glbs(
         _gfd = p.get("glb_front_deg")
         glb_front_deg = int(_gfd) if _gfd is not None else None
         obj_type_p    = str(p.get("type", ""))
-        _PLANE_OBJ_TYPES = ("window", "door", "art", "painting", "frame")
 
         # Flat plane GLBs (window/door/art/…) need flip_y=True: generate_window_plane
         # maps image-row-0 to world +Y, but OBB+placement inverts Y vs image convention.
         # For window/door, flip_x must always be False (plain panes/doors
         # have no asymmetric features).  For art/painting/frame, preserve
         # the flip_x set by the mirror check earlier.
-        if obj_type_p in _PLANE_OBJ_TYPES:
+        if _is_plane(obj_type_p):
             orient = dict(orient)
             orient["flip_y"] = True
-            if obj_type_p in ("window", "door"):
+            if _is_opening(obj_type_p):
                 orient["flip_x"] = False
             # else: keep orient["flip_x"] from the mirror check
 
@@ -3346,11 +3359,10 @@ def _overlay_glbs(
             glb_front_deg=glb_front_deg,
             embed=False,
             outward=False,   # window/door are planes flush on wall
-            detilt=(obj_type_p not in ("window", "door", "curtain",
-                                       "art", "frame", "painting")),
-            skip_obb_swap=(obj_type_p in _PLANE_OBJ_TYPES),
-            force_upright=(obj_type_p in _PLANE_OBJ_TYPES),
-            force_floor=(obj_type_p == "door"),
+            detilt=not _is_flat(obj_type_p),
+            skip_obb_swap=_is_plane(obj_type_p),
+            force_upright=_is_plane(obj_type_p),
+            force_floor=(trait(obj_type_p, "wall_opening") and trait(obj_type_p, "reaches_floor")),
         )
         if result is None:
             continue
@@ -3383,7 +3395,7 @@ def _overlay_glbs(
         # Curtain: pin top to the shared wall rod height recorded at placement time.
         # The re-derived transform may land slightly differently from placed_raw,
         # so we force the exact top here for visual consistency.
-        if obj_type_p == "curtain" and "final_top_y" in p:
+        if trait(obj_type_p, "window_covering") and "final_top_y" in p:
             _target_top = float(p["final_top_y"])
             _cur_top    = float(verts[:, 1].max())
             if abs(_target_top - _cur_top) > 1e-4:
@@ -3401,8 +3413,7 @@ def _overlay_glbs(
         #     threshold in _rasterize_vc_tri and get silently dropped → splat
         #     fills them in.
         # Splat runs second and z-tests each pixel, so it only fills holes.
-        from object_placement.wall_mounted.object_generation import _is_flat_wall as _ifw
-        if obj_type_p in ("window", "door", "art", "painting", "frame") or _ifw(obj_type_p):
+        if _is_plane(obj_type_p):
             n_tris = 0
             for tri in faces:
                 i0, i1, i2 = int(tri[0]), int(tri[1]), int(tri[2])
@@ -4543,10 +4554,9 @@ def run_corner_based(
     if limit is not None:
         targets = targets[:limit]
     # Process window/door planes first so other objects can collide-avoid them
-    _PLANE_TYPES = {"window", "door"}
     targets = (
-        [s for s in targets if s.get("type") in _PLANE_TYPES] +
-        [s for s in targets if s.get("type") not in _PLANE_TYPES]
+        [s for s in targets if _is_opening(s.get("type"))] +
+        [s for s in targets if not _is_opening(s.get("type"))]
     )
     print(f"[corner] {len(targets)} segment(s) of type(s) {target_types}")
     if not targets:
@@ -4715,13 +4725,8 @@ def run_corner_based(
 
         # Per-type default width:height ratio (used when bbox-derived width
         # is unreliable — i.e. X-clipped at the image border).
-        _DEFAULT_ASPECT = {
-            "art": 0.75, "painting": 0.75, "frame": 0.75, "poster": 0.75,
-            "mirror": 0.65,
-            "window": 0.60, "door": 0.45,
-            "tv": 1.78, "shelf": 5.0, "clock": 1.0,
-        }
-        _aspect = _DEFAULT_ASPECT.get(obj_type, 0.75)
+        _tsz    = typical_size_m(obj_type)
+        _aspect = (_tsz[0] / _tsz[2]) if _tsz and _tsz[0] > 0 and _tsz[2] > 0 else 0.75
 
         if mask_proj is not None:
             wall      = mask_proj["wall"]
@@ -4836,7 +4841,7 @@ def run_corner_based(
             mask_path, ref_pt, pos, fwd_h, fx, cy_px, tilt_tan, ceil)
         if height_result is not None:
             bot_wy, top_wy = height_result
-            if obj_type == "curtain":
+            if trait(obj_type, "window_covering"):
                 # Distinguish a floor-length DRAPE from a short VALANCE/topper.
                 # A valance has a wide, short silhouette (width >> height); a
                 # full drape is tall.  Only a real drape should be pinned to the
@@ -4999,7 +5004,7 @@ def run_corner_based(
         if not x_clipped:
             print(f"  [corner] mask_width: aspect={mask_width_aspect:.3f}m "
                   f"freespan={mask_width_freespan:.3f}m → using {mask_width:.3f}m")
-        _default_depth = _TYPE_DEFAULTS.get(obj_type, _TYPE_DEFAULTS["other"])["depth_m"]
+        _default_depth = _type_defaults(obj_type)["depth_m"]
         size = {
             "height_m": object_h,
             "width_m":  mask_width,
@@ -5014,11 +5019,11 @@ def run_corner_based(
         # implausible / aspect-flipped case from the segmentation bbox and rebuild
         # the size from the bbox aspect anchored to the type default. Update
         # object_h / mask_width too so the downstream mesh scaling follows.
-        if obj_type not in ("window", "door", "curtain"):
+        if not any_trait(obj_type, "wall_opening", "window_covering"):
             _bw = max(float(x2 - x1), 1.0); _bh = max(float(y2 - y1), 1.0)
             _bbox_asp = _bh / _bw
             _sz_asp   = size["height_m"] / max(size["width_m"], 1e-3)
-            _defs     = _TYPE_DEFAULTS.get(obj_type, _TYPE_DEFAULTS["other"])
+            _defs     = _type_defaults(obj_type)
             if (max(size["width_m"], size["height_m"]) < 0.30
                     or (_bbox_asp >= 1.0) != (_sz_asp >= 1.0)
                     or abs(np.log(_sz_asp / max(_bbox_asp, 1e-3))) > np.log(2.2)):
@@ -5050,8 +5055,7 @@ def run_corner_based(
         # ── Painting-below-window constraint ─────────────────────────────────
         # Art/photo on the same wall as a window and horizontally overlapping
         # it should hang BELOW the sill, not at curtain/window height.
-        _ART_BELOW_WIN_TYPES = {"art", "photo", "painting", "frame"}
-        if obj_type in _ART_BELOW_WIN_TYPES:
+        if trait(obj_type, "framed_art"):
             _half_w = size["width_m"] / 2.0
             _pf_lo  = free_init - _half_w
             _pf_hi  = free_init + _half_w
@@ -5122,7 +5126,7 @@ def run_corner_based(
         # ambiguous face directions; windows use frame-snap which overrides geometry).
         # For art/mirror/frame/painting: the VLM can clearly identify front vs back,
         # so trust its result.
-        _skip_vlm_flip_z = obj_type in ("window", "door", "curtain")
+        _skip_vlm_flip_z = any_trait(obj_type, "wall_opening", "window_covering")
         front_yaw_offset  = 0      # extra yaw from front-face detection (X-facing objects)
         front_face_flip_z = None   # authoritative flip_z from front-face check
 
@@ -5169,8 +5173,7 @@ def run_corner_based(
         # generate_window_plane creates the mesh with image-row-0 at world +Y,
         # but the OBB + placement pipeline inverts Y relative to image convention,
         # so flip_y=True is required to display the texture right-side up.
-        _PLANE_OBJ_TYPES_PLACE = ("window", "door", "art", "painting", "frame")
-        if obj_type in _PLANE_OBJ_TYPES_PLACE:
+        if _is_plane(obj_type):
             flip_y = True
             flip_x = False
             orient = dict(orient)   # copy — don't mutate the original seg dict
@@ -5232,9 +5235,7 @@ def run_corner_based(
         # "most-Z-aligned" heuristic already selects the correct depth axis from the
         # original GLB orientation; adding yaw_offset afterward would rotate the
         # already-correct shelf and point the thin side at the wall instead of the back.
-        _is_detilt_obj = obj_type not in (
-            "window", "door", "curtain", "art", "frame", "painting"
-        )
+        _is_detilt_obj = not _is_flat(obj_type)
         if front_yaw_offset != 0 and not _is_detilt_obj:
             glb_front_deg = (glb_front_deg + front_yaw_offset) % 360
             print(f"  [front_face] applied yaw_offset {front_yaw_offset:+d}° → "
@@ -5242,15 +5243,14 @@ def run_corner_based(
 
         # Windows/doors: skip iterative centroid refinement — handles or
         # non-symmetric parts shift the rendered centroid, causing frame drift.
-        if obj_type not in ("window", "door"):
+        if not _is_opening(obj_type):
             world_pt = _refine_free_axis(
                 glb_path, wall, world_pt, size, room,
                 pos, fwd_h, fx, _project, mask_path,
                 flip_y=flip_y, flip_x=flip_x, flip_z=flip_z,
                 glb_front_deg=glb_front_deg,
                 front_yaw_offset=front_yaw_offset,
-                detilt=(obj_type not in ("window", "door", "curtain",
-                                         "art", "frame", "painting")),
+                detilt=not _is_flat(obj_type),
                 max_iters=refine_iters,
             )
             print(f"  [corner] after refinement: world_pt={np.round(world_pt,3).tolist()}")
@@ -5259,15 +5259,13 @@ def run_corner_based(
         # Skip sliding for: windows/doors (fixed by mask), and curtains/blinds
         # (they intentionally overlap a window opening — conflict with the window
         # placement is expected and correct).
-        _SKIP_COLLISION = {"window", "door", "curtain", "blind", "shutter"}
-        if obj_type not in _SKIP_COLLISION:
+        if not any_trait(obj_type, "wall_opening", "window_covering"):
             # Frame-shaped objects (paintings, mirrors, clocks) can need a
             # large slide when their initial back-projected position is at
             # a wall corner where rays converge.  The default 0.15 m cap
             # is too tight (clear gap is often 1-2 m away).  Allow up to
             # half the wall length for these flat types.
-            _flat_frames = {"art", "painting", "frame", "mirror", "clock"}
-            if obj_type in _flat_frames:
+            if trait(obj_type, "framed_art"):
                 _wall_axis_len = (float(room.get("floor_width_m", 4.0))
                                   if wall in ("back", "front")
                                   else float(room.get("floor_depth_m", 4.0)))
@@ -5291,11 +5289,10 @@ def run_corner_based(
             front_yaw_offset=front_yaw_offset,
             embed=False,
             outward=False,   # plane GLB: back face flush to wall, textured face into room
-            detilt=(obj_type not in ("window", "door", "curtain",
-                                       "art", "frame", "painting")),
-            skip_obb_swap=(obj_type in ("window", "door")),
-            force_upright=(obj_type in ("window", "door")),
-            force_floor=(obj_type == "door"),
+            detilt=not _is_flat(obj_type),
+            skip_obb_swap=_is_opening(obj_type),
+            force_upright=_is_opening(obj_type),
+            force_floor=(trait(obj_type, "wall_opening") and trait(obj_type, "reaches_floor")),
         )
         if result is None:
             print("  [corner] transform failed — skipping")
@@ -5306,7 +5303,7 @@ def run_corner_based(
         # Scale the plane GLB so it exactly covers the 2D mask-projected region.
         # Both horizontal and vertical extents come directly from mask_proj so
         # the plane matches the segmented mask, not any VLM-estimated size.
-        if obj_type in ("window", "door"):
+        if _is_opening(obj_type):
             fa = 0 if wall in ("back", "front") else 2
 
             frm_fa_lo = float(np.percentile(verts[:, fa], 2))
@@ -5330,7 +5327,7 @@ def run_corner_based(
             # lowest VISIBLE mask pixel, which understates the true floor contact
             # whenever furniture occludes the door's base (the common case) —
             # ground it unconditionally instead of trusting the mask bottom.
-            if obj_type == "door":
+            if trait(obj_type, "wall_opening") and trait(obj_type, "reaches_floor"):
                 tgt_y_lo = 0.0
 
             # Window-only: scale the snap target up to compensate for
@@ -5340,7 +5337,7 @@ def run_corner_based(
             # extend outward — because the top of a window is rarely the
             # occluded edge (curtains drape down, plants sit below sill,
             # furniture covers the lower portion).  Doors are excluded.
-            if obj_type == "window" and _WINDOW_SNAP_SCALE != 1.0:
+            if trait(obj_type, "glazed") and _WINDOW_SNAP_SCALE != 1.0:
                 fa_room_max = float(W_m if wall in ("back", "front") else D_m)
                 # Horizontal: scale around centre
                 ctr_h  = (tgt_fa_lo + tgt_fa_hi) / 2.0
@@ -5375,7 +5372,7 @@ def run_corner_based(
         # of the actual mesh to top_wy — the object hangs down from its attachment
         # point (rod, nail, hook) rather than floating at its centroid.
         # Windows/doors are already fully snapped by their own block above.
-        if obj_type not in ("window", "door") and height_result is not None:
+        if not _is_opening(obj_type) and height_result is not None:
             mesh_top   = float(verts[:, 1].max())
             shift_y    = top_wy - mesh_top
             if abs(shift_y) > 1e-4:
@@ -5391,7 +5388,7 @@ def run_corner_based(
         # Scale the free (horizontal wall) axis so the curtain fills exactly the
         # mask-projected horizontal extent.  Y is already handled by top-pin above
         # and curtain bottom-alignment after the loop.
-        if obj_type == "curtain" and mask_proj is not None:
+        if trait(obj_type, "window_covering") and mask_proj is not None:
             fa       = 0 if wall in ("back", "front") else 2
             tgt_lo   = float(mask_proj["free_lo"])
             tgt_hi   = float(mask_proj["free_hi"])
@@ -5437,8 +5434,7 @@ def run_corner_based(
                       f"(wall={wall}  pivot={world_pt.round(3).tolist()})")
 
         # ── Back-face tilt correction ─────────────────────────────────────────
-        _flat_types = ("window", "door", "curtain", "art", "frame", "painting")
-        _tilt_cap   = None if obj_type in _flat_types else 3.0
+        _tilt_cap   = None if _is_flat(obj_type) else 3.0
         verts, tilt_theta_deg = _apply_tilt_correction(
             verts, wall, obj_type, W_m, D_m, max_theta_deg=_tilt_cap)
 
@@ -5446,10 +5442,10 @@ def run_corner_based(
         placed_raw.append((f"# segment {idx:02d} ({obj_type})\n", verts, faces))
 
         # Record placement — sync size_m from actual verts so JSON matches OBJ
-        if obj_type == "curtain" and mask_proj is not None:
+        if trait(obj_type, "window_covering") and mask_proj is not None:
             fa = 0 if wall in ("back", "front") else 2
             size["width_m"] = float(verts[:, fa].max() - verts[:, fa].min())
-        if obj_type in ("window", "door"):
+        if _is_opening(obj_type):
             fa = 0 if wall in ("back", "front") else 2
             size["width_m"]  = float(verts[:, fa].max() - verts[:, fa].min())
             size["height_m"] = float(verts[:, 1].max()  - verts[:, 1].min())
@@ -5498,14 +5494,14 @@ def run_corner_based(
     # already-top-aligned mesh.
     curtain_wall_ymax: dict[str, float] = {}
     for pi, (_, p_verts, _f) in enumerate(placed_raw):
-        if placements[pi]["type"] == "curtain":
+        if trait(placements[pi]["type"], "window_covering"):
             w_key = placements[pi]["wall"]
             ymax  = float(p_verts[:, 1].max())
             if w_key not in curtain_wall_ymax or ymax > curtain_wall_ymax[w_key]:
                 curtain_wall_ymax[w_key] = ymax
 
     for pi, (comment, p_verts, p_faces) in enumerate(placed_raw):
-        if placements[pi]["type"] != "curtain":
+        if not trait(placements[pi]["type"], "window_covering"):
             continue
         w_key      = placements[pi]["wall"]
         target_top = curtain_wall_ymax.get(w_key)
@@ -5601,14 +5597,13 @@ def run_corner_based(
         f.writelines(orig_lines)
         f.write("\n# ── Wall-mounted object placements (corner-based) ─\n")
         running_n = base_n_verts
-        _PLANE_TYPES_OBJ = {"window", "door", "art", "painting", "frame"}
         for (comment, w_verts, w_faces), p in zip(placed_raw, placements):
             seg_idx    = p["segment_index"]
             obj_type_w = str(p.get("type", ""))
 
             # Flat-plane GLBs have front+back face layers (for OBB detection).
             # Keep only the wall-side layer to avoid a visible double mesh.
-            if obj_type_w in _PLANE_TYPES_OBJ and len(w_verts) % 2 == 0:
+            if _is_plane(obj_type_w) and len(w_verts) % 2 == 0:
                 half = len(w_verts) // 2
                 wall_w = p.get("wall", "")
                 # Wall-normal axis: Z for back/front walls, X for left/right
@@ -5657,9 +5652,8 @@ def run_corner_based(
                     glb_front_deg=gfd_w,
                     embed=False,
                     outward=False,   # window/door are planes flush on wall (no outward protrusion)
-                    detilt=(obj_type_w not in ("window", "door", "curtain",
-                                               "mirror", "art", "frame", "painting")),
-                    force_floor=(obj_type_w == "door"),
+                    detilt=not _is_flat(obj_type_w),
+                    force_floor=(trait(obj_type_w, "wall_opening") and trait(obj_type_w, "reaches_floor")),
                 )
                 if res is None:
                     continue
@@ -5689,7 +5683,7 @@ def run_corner_based(
 
     # ── Post-render mirror check (same logic as in `run`) ───────────────────
     _art_segs = [(_i, _p) for _i, _p in enumerate(placements)
-                 if _p.get("type") in ("art", "painting", "frame")]
+                 if trait(_p.get("type"), "framed_art")]
     if _art_segs and render_path and Path(render_path).exists():
         _any_flipped = False
         for _i, _p in _art_segs:
@@ -5771,7 +5765,7 @@ def make_placement_animation(
     place_dir = out_dir / "wall_mounted" / "placements"
 
     # ── Same base-render selection as _render_objects ────────────────────────
-    placing_openings = any(p.get("type") in ("window", "door") for p in placements)
+    placing_openings = any(_is_opening(p.get("type")) for p in placements)
     openings_render  = place_dir / "render_openings_filled.png"
 
     if not placing_openings and openings_render.exists():
@@ -5799,10 +5793,9 @@ def make_placement_animation(
     gif_h = int(H * gif_width / W)
 
     # ── Window-first render order (same as _overlay_glbs) ────────────────────
-    _PLANE_TYPES = {"window", "door"}
     ordered = (
-        [p for p in placements if p.get("type") in _PLANE_TYPES] +
-        [p for p in placements if p.get("type") not in _PLANE_TYPES]
+        [p for p in placements if _is_opening(p.get("type"))] +
+        [p for p in placements if not _is_opening(p.get("type"))]
     )
 
     print(f"[animate] Building placement GIF: {len(ordered)} objects, incremental …")

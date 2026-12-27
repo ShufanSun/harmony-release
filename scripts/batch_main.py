@@ -20,7 +20,7 @@ Usage:
     python scripts/batch_main.py
 
     # Only specific images:
-    python scripts/batch_main.py --only pexels_1571468 pexels_1743229
+    python scripts/batch_main.py --only my_room_a my_room_b
 
     # Skip the slow 3D-gen + placement stages while iterating on earlier ones:
     python scripts/batch_main.py --skip object_generation \

@@ -9,7 +9,7 @@ an already-placed scene's furniture_placements.json (useful for re-deriving the
 group without a full re-placement).
 
 Usage:
-    python scripts/anchor_seating_group.py --scene outputs/front3d/rgb_003084
+    python scripts/anchor_seating_group.py --scene outputs/my_room
 """
 from __future__ import annotations
 

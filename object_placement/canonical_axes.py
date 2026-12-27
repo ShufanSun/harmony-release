@@ -1,4 +1,4 @@
-"""Canonical axes for flat generated meshes (12-18, user).
+"""Canonical axes for flat generated meshes.
 
 A generated mesh of a flat thing (mirror, framed board, wall shelf panel, TV) can
 come out rotated or leaning: Hunyuan works from a perspective crop.  For a flat

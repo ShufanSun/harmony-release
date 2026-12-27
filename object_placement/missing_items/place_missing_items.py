@@ -5,7 +5,7 @@ from the rendered scene after furniture + decoration placement.
 Run as a standalone post-decoration stage (does NOT modify decorations/):
 
     python -m object_placement.missing_items.place_missing_items \
-        --output-dir outputs/Demo/living_room9
+        --output-dir outputs/Demo/my_room
 
 Pipeline per missing-item type (e.g. "lamp"):
 
@@ -50,6 +50,7 @@ from PIL import Image, ImageDraw
 
 # Reuse helpers from existing modules
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from object_placement.object_traits import any_trait, trait  # noqa: E402
 
 # ── Config ────────────────────────────────────────────────────────────────────
 
@@ -63,51 +64,28 @@ VLM_API_URL = os.environ.get(
 # This used to be decoration-scale ONLY, on the reasoning that "furniture comes
 # from upstream stages" and "the wall_mounted stage handles paintings".  That
 # reasoning assumes the upstream stage SUCCEEDED.  When it doesn't, nothing
-# else ever looks: elegant lost the foreground table that carried the room's
-# main lamp (the lamp was then hosted onto the fireplace mantel), and
-# pexels_12881062 lost a wall-sized painting AND its windows — which left the
+# else ever looks: a scene can lose the foreground table that carried the room's
+# main lamp (the lamp then hosted onto the fireplace mantel), or
+# lose a wall-sized painting AND its windows — which left the
 # lighting stage with no sources at all and shipped a black render.
 #
 # A missing-object detector that cannot report the objects that actually go
 # missing is not a safety net.  So: any domain, and the domain decides where
 # the recovered object is routed.
-_DECOR_TYPES = {
-    "lamp", "desk lamp", "table lamp", "floor lamp",
-    "sculpture", "figurine", "trophy",
-    "candle", "candle holder",
-    "vase", "decorative vase",
-    "clock", "small clock",
-    "framed photo", "picture frame",
-    "books", "bowl", "tray", "bottle", "cushion", "throw pillow",
-    "potted plant", "plant",
-}
+def _type_domain(t: str, default: str = "other") -> str:
+    """Owning domain of a recovered object, from its traits (fallback when the
+    VLM detection gives none)."""
+    if (trait(t, "small_decor") or trait(t, "soft_textile")
+            or (trait(t, "light_source") and not any_trait(t, "wall_mounted", "ceiling_mounted"))):
+        return "decoration"
+    if any_trait(t, "floor_furniture", "floor_covering"):
+        return "furniture"
+    if any_trait(t, "wall_mounted", "flat_on_wall", "wall_opening", "window_covering"):
+        return "wall"
+    return default
 
-_LARGE_FURNITURE_TYPES = {
-    "sofa", "couch", "loveseat", "armchair", "chair", "stool", "ottoman",
-    "coffee_table", "side_table", "end_table", "dining_table",
-    "desk", "console_table", "tv_stand", "sideboard", "dresser",
-    "bed", "nightstand",
-    "shelf", "bookshelf", "bookcase", "cabinet", "wardrobe",
-    "fireplace", "carpet", "rug",
-}
 
-_WALL_TYPES = {
-    "painting", "framed art", "artwork", "poster", "canvas", "wall art",
-    "mirror", "window", "door", "curtain", "blinds",
-    "wall lamp", "sconce", "tv", "wall clock", "shelf unit",
-    "radiator", "air conditioner", "tapestry", "wall hanging",
-}
-
-# type → owning domain, for routing a recovered object to the right placer.
-_TYPE_DOMAIN = {}
-for _t in _DECOR_TYPES:
-    _TYPE_DOMAIN[_t] = "decoration"
-for _t in _LARGE_FURNITURE_TYPES:
-    _TYPE_DOMAIN.setdefault(_t, "furniture")
-for _t in _WALL_TYPES:
-    _TYPE_DOMAIN.setdefault(_t, "wall")
-
-_ELIGIBLE_TYPES = set(_TYPE_DOMAIN)
+_DOMAINS = ("furniture", "wall", "ceiling", "decoration")
 
 
 # ── VLM utilities ────────────────────────────────────────────────────────────
@@ -164,6 +142,8 @@ Report objects of ANY size and ANY kind, including:
   - wall-mounted: painting, framed art, poster, mirror, window, door,
     curtain, wall lamp, sconce, tv, air conditioner, radiator
   - decoration: lamp, vase, books, candle, plant, bowl, cushion, figurine
+  - ceiling: anything hanging from or fixed to the ceiling
+  (these are examples, not a closed list: name any object by what it is)
 
 An earlier stage was SUPPOSED to place these, but stages fail silently, so
 do not assume something was handled elsewhere — if it is in the photo and
@@ -173,7 +153,10 @@ EXCLUDE only these, which are already placed:
   {already_placed}
 
 The photograph is {w} x {h} pixels. For each missing object return:
-  - "type": the most specific name from the lists above.
+  - "type": the most specific name for the object.
+  - "domain": where it is supported in the room: "furniture" (stands on the
+    floor), "wall" (mounted on or set into a wall), "ceiling" (hangs from or is
+    fixed to the ceiling), or "decoration" (sits on another object).
   - "box_px": a tight bounding box [x0, y0, x1, y1] in PIXEL coordinates
     measured from the TOP-LEFT corner, with x0<x1 and y0<y1.  This is used
     to segment the object directly, so it must actually enclose it.
@@ -186,7 +169,7 @@ images, and do not invent things a room like this usually contains.
 
 Return ONLY valid JSON, no markdown:
 {{"missing": [
-   {{"type": "...", "box_px": [x0, y0, x1, y1],
+   {{"type": "...", "domain": "...", "box_px": [x0, y0, x1, y1],
      "description": "...", "confidence": 0.0}}
 ]}}
 If nothing is missing, return {{"missing": []}}.
@@ -213,15 +196,22 @@ def _vlm_detect_missing(
     if not result:
         return []
     out = []
+    # One unit for the whole answer: a single coordinate beyond the 0-1000 grid
+    # shows the model answered in pixels, as asked, so no box of it is rescaled.
+    _grid = False if _answer_exceeds_grid(result.get("missing")) else None
     for item in result.get("missing", []) or []:
         if not isinstance(item, dict):
             continue
         t = str(item.get("type", "")).strip().lower()
         if not t:
             continue
-        if t not in _ELIGIBLE_TYPES:
-            print(f"  [detect] dropping ineligible type '{t}'")
-            continue
+        # The VLM says where the object is supported; the word lists are only a
+        # fallback when it does not.  (e.g. a missing chandelier, conf
+        # 0.95, was dropped because 'chandelier' was in no list, so the run said
+        # nothing was missing.  No vocabulary list can be complete.)
+        dom = str(item.get("domain", "")).strip().lower()
+        if dom not in _DOMAINS:
+            dom = _type_domain(t)
         if t in already_placed:
             print(f"  [detect] dropping already-placed type '{t}'")
             continue
@@ -229,10 +219,10 @@ def _vlm_detect_missing(
         # SAM is promptable by rectangle, so a usable box means we never have
         # to ask GroundingDINO to find this object again.  A missing or
         # nonsensical box is not fatal — it falls back to the GDINO path.
-        box = _sanitise_box(item.get("box_px"), *ref_photo.size)
+        box = _sanitise_box(item.get("box_px"), *ref_photo.size, grid=_grid)
         out.append({
             "type": t,
-            "domain": _TYPE_DOMAIN.get(t, "decoration"),
+            "domain": dom,
             "box_px": box,
             "confidence": float(item.get("confidence", 0.0) or 0.0),
             "description": str(item.get("description", "")).strip(),
@@ -243,7 +233,26 @@ def _vlm_detect_missing(
     return out
 
 
-def _sanitise_box(b, w: int, h: int) -> "list[int] | None":
+# A box with every coordinate <= 1000 is read as the 0-1000 grid only when the
+# image is clearly larger than the grid.  For a photo of about 1000 px a correct
+# PIXEL answer also stays <= 1000: on a 1024-px photo every box was stretched by
+# 2.4 % (a floor lamp box [860,345,962,548] became [881,353,985,561]) while the
+# rug box, reaching x=1024, was not.  A true grid answer read as pixels is off
+# by the same few percent there, so pixels — what the prompt asks for — win.
+GRID_1000_MIN_SIDE = 1500
+
+
+def _answer_exceeds_grid(items) -> bool:
+    for it in items or []:
+        try:
+            if max(float(v) for v in (it or {}).get("box_px") or []) > 1000:
+                return True
+        except Exception:
+            continue
+    return False
+
+
+def _sanitise_box(b, w: int, h: int, grid: "bool | None" = None) -> "list[int] | None":
     """Clamp a VLM-supplied box to the image; reject degenerate/absurd ones.
 
     A model asked for pixel coordinates sometimes answers in normalised or
@@ -256,7 +265,8 @@ def _sanitise_box(b, w: int, h: int) -> "list[int] | None":
         return None
     if max(x0, y0, x1, y1) <= 1.0:                       # normalised 0-1
         x0, x1, y0, y1 = x0 * w, x1 * w, y0 * h, y1 * h
-    elif max(x0, y0, x1, y1) <= 1000 and max(w, h) > 1000:   # 0-1000 grid
+    elif (grid if grid is not None else
+          (max(x0, y0, x1, y1) <= 1000 and max(w, h) >= GRID_1000_MIN_SIDE)):  # 0-1000 grid
         x0, x1 = x0 / 1000.0 * w, x1 / 1000.0 * w
         y0, y1 = y0 / 1000.0 * h, y1 / 1000.0 * h
     if x1 < x0:
@@ -401,20 +411,63 @@ def _save_seg_outputs(out_dir: Path, type_safe: str, idx: int,
 
 # ── Step 3: optional inpaint (best-effort; skips silently if unavailable) ────
 
-def _inpaint_optional(crop_path: Path, mask_path: Path,
-                      dst: Path) -> "Path | None":
-    """Try to call the existing decoration inpainter if available.  This
-    is a best-effort hook; many setups don't have it wired and that's OK
-    — Hunyuan can consume the raw crop directly."""
+def _clean_description(description: str, scene_labels=()) -> str:
+    """The detector's description names where the object is ("on the right side
+    of the coffee table, in front of ..."); the image edit must see only what the
+    object looks like (as the decoration stage's descriptions are cleaned)."""
+    d = re.split(r"[,;:]", str(description or ""), maxsplit=1)[0].strip()
     try:
-        from object_placement.decorations.inpaint_decorations import inpaint_one
+        from object_placement.decorations.inpaint_decorations import _strip_scene_context
+        d = _strip_scene_context(d, scene_labels)
     except Exception:
-        return None
+        pass
+    return d.strip().rstrip(",. ")
+
+
+def _inpaint_optional(crop_path: Path, mask_path: Path, dst: Path,
+                      phrase: str = "object", description: str = "",
+                      scene_labels=(), edit_fn=None, check_fn=None) -> "Path | None":
+    """Clean single-object image for Hunyuan, made the way the decoration stage
+    makes the source of every decoration mesh: an image edit of the object cut
+    out on grey, the true colour read from its pixels, then the VLM quality check
+    (one retry).  Returns None when no edit passes — the caller then meshes the
+    cut-out, as the decoration stage does.
+
+    This used to import a function the decoration inpainter does not have, so
+    it always returned None and every recovered object was meshed from the raw
+    photo crop (often under 100 px): Hunyuan made flat slabs of them, which
+    rendered as nothing at all."""
     try:
-        inpaint_one(crop_path, mask_path, dst)
-        return dst if dst.exists() else None
+        from object_placement.decorations import inpaint_decorations as idec
     except Exception as e:
-        print(f"  [inpaint] best-effort inpaint failed ({e}) — using raw crop")
+        print(f"  [inpaint] decoration inpainter unavailable ({e}) — using the cut-out")
+        return None
+    if dst.exists():
+        print(f"  [inpaint] reusing existing {dst.name}")
+        return dst
+    edit_fn = edit_fn or idec._call_edit
+    check_fn = check_fn or idec._vlm_quality_check
+    try:
+        crop = Image.open(crop_path).convert("RGB")
+        desc = _clean_description(description, scene_labels) or phrase
+        colour = idec._extract_crop_colour(crop)
+        if colour:
+            desc = idec._inject_colour_into_description(idec._strip_colour_words(desc), colour)
+        for attempt in range(idec.MAX_RETRIES + 1):
+            res = edit_fn(crop, phrase, desc, False, cfg_scale=3.0)
+            if res is None:
+                continue
+            qc = check_fn(res, phrase, description=desc) or {}
+            print(f"  [inpaint] attempt {attempt}: ok={qc.get('ok', True)} "
+                  f"score={qc.get('score')} — {qc.get('reason', '')}")
+            if qc.get("ok", True):
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                res.save(dst)
+                return dst
+        print("  [inpaint] no edit passed the quality check — using the cut-out")
+        return None
+    except Exception as e:
+        print(f"  [inpaint] edit failed ({type(e).__name__}: {e}) — using the cut-out")
         return None
 
 
@@ -456,11 +509,11 @@ Return ONLY valid JSON, no markdown:
 """
 
 
-_LAMP_LIKE_TYPES = {"lamp", "desk lamp", "table lamp"}
-_FLOOR_LAMP_TYPES = {"floor lamp"}
-_SEATING_TYPES = {"sofa", "couch", "loveseat", "armchair", "chair"}
-_NON_SURFACE_TYPES = {"plant", "tree", "sculpture", "statue",
-                      "lamp", "floor lamp", "floor_lamp"}
+def _non_surface(t: str) -> bool:
+    """Nothing is set on it: a light source, or anything that is not a table,
+    storage piece, seat or bed and does not commonly carry items."""
+    return trait(t, "light_source") or not any_trait(
+        t, "holds_items", "table", "storage_box", "seating", "bed")
 
 
 def _geo_pick_furniture(item_bbox_px: "list[int]",
@@ -518,18 +571,18 @@ def _geo_pick_furniture(item_bbox_px: "list[int]",
     # gets the inverse — it stands on the floor and the nearest furniture
     # is a spatial anchor only.
     item_lower = item_type.lower()
-    is_table_lamp = any(kw in item_lower for kw in _LAMP_LIKE_TYPES) and not any(
-        kw in item_lower for kw in _FLOOR_LAMP_TYPES)
-    is_floor_lamp = any(kw in item_lower for kw in _FLOOR_LAMP_TYPES)
+    _light = trait(item_lower, "light_source")
+    is_floor_lamp = _light and trait(item_lower, "floor_furniture")
+    is_table_lamp = _light and not is_floor_lamp
 
     def _is_valid(f: dict) -> bool:
         idx = int(f.get("index", -1))
         if idx < 0:
             return False
         ftype = f.get("type", "").lower()
-        if ftype in _NON_SURFACE_TYPES:
+        if _non_surface(ftype):
             return False
-        if is_table_lamp and ftype in _SEATING_TYPES:
+        if is_table_lamp and trait(ftype, "seating"):
             return False           # desk lamp must not go on sofa/chair
         if "position_m" not in f:
             return False
@@ -632,34 +685,48 @@ def _glb_native_extents(glb_path: Path) -> "tuple[float, float, float]":
             float(b[1, 2] - b[0, 2]))
 
 
-def _force_upright_rotation(glb_path: Path) -> "list[list[float]]":
-    """Pick a 90°-step rotation that puts the GLB's LONGEST axis along world Y.
+_TO_Y = {  # 90-degree turns that put mesh axis k along world +Y
+    0: [[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]],    # about Z: e_x -> e_y
+    2: [[1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, -1.0, 0.0]],    # about X: e_z -> e_y
+}
 
-    Hunyuan3D often emits tall objects (lamps, vases, candles) lying on their
-    side — the mesh's natural Y-extent is the SHORTEST dimension instead of the
-    tallest.  `_dec_level_base` only handles small (≤45°) tilts, so we need an
-    explicit 90° flip first.  Returns a 3×3 rotation matrix (as nested lists)
-    that, when right-multiplied onto the centred mesh, makes the longest axis
-    point along +Y.
-    """
-    nw, nh, nd = _glb_native_extents(glb_path)
-    extents = (nw, nh, nd)
-    longest = int(np.argmax(extents))
-    if longest == 1:
-        return np.eye(3).tolist()                  # already vertical
-    if longest == 0:                               # X is longest → rotate so X→Y
-        # Rotate around Z by +90°: (x,y,z) → (-y, x, z); but we want X to become Y.
-        # Use rotation that maps +X to +Y: rotation about Z by -90° gives (y,-x,z).
-        # We want (y, x, z) → matrix that sends e_x → e_y, e_y → -e_x, e_z → e_z
-        # which is rotation about Z by +90°.
-        return [[0.0, -1.0, 0.0],
-                [1.0,  0.0, 0.0],
-                [0.0,  0.0, 1.0]]
-    # longest == 2: Z is longest → rotate so Z→Y (rotate about X by -90°)
-    # sends e_z → e_y, e_y → -e_z, e_x → e_x
-    return [[1.0, 0.0,  0.0],
-            [0.0, 0.0, -1.0],
-            [0.0, 1.0,  0.0]]
+
+def _upright_axis(extents, bbox_px=None) -> int:
+    """Which mesh axis stands vertical: 1 (the mesh's own up, as the decoration
+    stage uses every Hunyuan mesh) unless the photo contradicts it.
+
+    Hunyuan sometimes emits a tall object lying on its side.  The photo box
+    tells which: the up axis is the one whose height:width ratio (that axis
+    against the longer of the other two) is closer, in log ratio, to the box's
+    height:width — the mesh's own up or its longest axis.  Turning the longest
+    axis up regardless (the old rule) stood every wide object on its end."""
+    ext = [max(float(e), 1e-6) for e in extents]
+    longest = int(np.argmax(ext))
+    if longest == 1 or not bbox_px:
+        return 1
+    try:
+        bw = float(bbox_px[2]) - float(bbox_px[0])
+        bh = float(bbox_px[3]) - float(bbox_px[1])
+    except Exception:
+        return 1
+    if bw <= 0 or bh <= 0:
+        return 1
+
+    def _ratio(up: int) -> float:
+        return ext[up] / max(e for k, e in enumerate(ext) if k != up)
+
+    box = bh / bw
+    d_native = abs(np.log(_ratio(1) / box))
+    d_long = abs(np.log(_ratio(longest) / box))
+    return longest if d_long < d_native else 1
+
+
+def _yawed(yaw_deg: float, upright) -> "list[list[float]]":
+    """The placement rotation: stand the mesh up first, then turn it about the
+    vertical.  The yaw search must keep the upright turn — replacing the
+    rotation by the bare yaw laid a stood-up object back on its side, while its
+    scale had been computed for it standing."""
+    return (np.asarray(_yaw_rotation(yaw_deg)) @ np.asarray(upright, dtype=np.float64)).tolist()
 
 
 def _robust_base_offset(glb_path: Path,
@@ -795,22 +862,20 @@ def _place_one(item_entry: dict,
     then snap to the supporting surface (or to floor + behind for on_floor).
     Everything is clamped to room bounds as a last-line safety.
     """
-    nat_w, nat_h, nat_d = _glb_native_extents(glb_path)
-    # Use the LONGEST native extent as the height proxy — Hunyuan often emits
-    # tall objects with their long axis on X or Z, so blindly scaling to the
-    # mesh's native height (a tiny dimension) made the lamp hilariously short.
-    longest_native = max(nat_w, nat_h, nat_d)
+    nat = _glb_native_extents(glb_path)
+    # The axis that stands vertical (the mesh's own up unless the photo box says
+    # the mesh lies on its side) is scaled to the height the photo box shows.
+    up = _upright_axis(nat, bbox_px)
+    upright_R = np.eye(3).tolist() if up == 1 else [list(r) for r in _TO_Y[up]]
+    up_native = nat[up]
+    horiz = [e for k, e in enumerate(nat) if k != up]
     target_h = _silhouette_target_height(bbox_px, furn, camera, img_h)
-    scale = target_h / max(longest_native, 1e-6)
-    # After applying _force_upright_rotation, longest axis IS Y, so size_m
-    # height = longest_native * scale by construction.
+    scale = target_h / max(up_native, 1e-6)
     sm = {
-        "width_m":  float(min(nat_w, nat_d) * scale),
-        "height_m": float(longest_native * scale),
-        "depth_m":  float(min(nat_w, nat_d) * scale),
+        "width_m":  float(max(horiz) * scale),
+        "height_m": float(up_native * scale),
+        "depth_m":  float(min(horiz) * scale),
     }
-
-    upright_R = _force_upright_rotation(glb_path)
 
     if furn is not None and "position_m" in furn:
         p = list(furn["position_m"])
@@ -964,12 +1029,17 @@ def run(output_dir: "str | Path",
         skip_detect: bool = False,
         animate: bool = False,
         animate_frame_ms: int = 700,
-        animate_gif_width: int = 1500) -> Path:
+        animate_gif_width: int = 1500,
+        missing_specs: "list[dict] | None" = None) -> Path:
     """Detect → segment → generate → place missing decoration items.
 
     missing_types : optional explicit list of types to bypass VLM detection
                     (useful for testing one type at a time, or when the
                     detector already ran and you want to re-place).
+    missing_specs : optional list of already-detected items (the dicts
+                    _vlm_detect_missing returns: type, domain, box_px,
+                    description, confidence) — bypasses detection and keeps
+                    the VLM boxes, so SAM is prompted by them directly.
     """
     out_dir = Path(output_dir).resolve()
     if not out_dir.is_dir():
@@ -1004,7 +1074,10 @@ def run(output_dir: "str | Path",
     # 2. Detect missing items.
     placed_cats = _placed_categories(out_dir)
     print(f"[missing] already-placed categories: {sorted(placed_cats) or '(none)'}")
-    if missing_types is not None:
+    if missing_specs is not None:
+        missing = [dict(m) for m in missing_specs if m.get("type")]
+        print(f"[missing] given items: {[m['type'] for m in missing]}")
+    elif missing_types is not None:
         missing = [{"type": str(t).lower().strip(), "description": ""}
                    for t in missing_types]
         print(f"[missing] explicit types: {[m['type'] for m in missing]}")
@@ -1022,10 +1095,10 @@ def run(output_dir: "str | Path",
     # or window is still detected and reported above, but placing it here would
     # put it on a tabletop — leave it to a re-run of its own domain's stage.
     _report_only = [m for m in missing
-                    if m.get("domain", _TYPE_DOMAIN.get(m["type"], "decoration"))
+                    if m.get("domain", _type_domain(m["type"], "decoration"))
                     != "decoration"]
     for m in _report_only:
-        _dom = m.get("domain", _TYPE_DOMAIN.get(m["type"]))
+        _dom = m.get("domain", _type_domain(m["type"], None))
         print(f"[missing] '{m['type']}' is a {_dom} object — reported, NOT placed "
               f"(re-run the {_dom} stage to recover it)")
     missing = [m for m in missing if m not in _report_only]
@@ -1099,13 +1172,17 @@ def run(output_dir: "str | Path",
         mask_path = seg_dir / seg_meta["mask_file"]
 
         # --- 3b. Inpaint (best-effort) ---
-        ipt_path = _inpaint_optional(crop_path, mask_path,
-                                     ipt_dir / f"{type_safe}_00_inpaint.png")
+        ipt_path = _inpaint_optional(
+            crop_path, mask_path, ipt_dir / f"{type_safe}_00_inpaint.png",
+            phrase=type_, description=spec.get("description", ""),
+            scene_labels=[str(f.get("type") or "") for f in furn_list])
         glb_src = ipt_path if ipt_path is not None else crop_path
 
         # --- 3c. Generate GLB ---
         glb_path = obj_dir / f"{type_safe}_00.glb"
-        if not glb_path.exists():
+        # a mesh older than its source image was made from an earlier source
+        # (e.g. the raw crop before the clean image existed): make it again
+        if not glb_path.exists() or glb_path.stat().st_mtime < Path(glb_src).stat().st_mtime:
             ok = _generate_glb(glb_src, glb_path, texture=not no_texture)
             if not ok:
                 print(f"  [hunyuan] generation failed for '{type_}' — skipping")
@@ -1180,6 +1257,7 @@ def run(output_dir: "str | Path",
 
         # --- 3f. Rotation feedback (hill-climb pairwise) ---
         # Best-effort; if any render fails, keep yaw=0.
+        upright = entry["rotation_3x3"]       # the yaw turns about this, never replaces it
         try:
             current_yaw = 0.0
             placements_with_item = list(placements) + [entry]
@@ -1194,10 +1272,10 @@ def run(output_dir: "str | Path",
                 for step in range(rot_steps):
                     cand_yaw = current_yaw + direction * rot_step_deg
                     # Render left = current_yaw, right = cand_yaw
-                    entry["rotation_3x3"] = _yaw_rotation(current_yaw)
+                    entry["rotation_3x3"] = _yawed(current_yaw, upright)
                     left_path = place_dir / f"{type_safe}_00_yaw{int(round(current_yaw)):+d}.png"
                     left_render = _render_scene(out_dir, placements_with_item, left_path)
-                    entry["rotation_3x3"] = _yaw_rotation(cand_yaw)
+                    entry["rotation_3x3"] = _yawed(cand_yaw, upright)
                     right_path = place_dir / f"{type_safe}_00_yaw{int(round(cand_yaw)):+d}.png"
                     right_render = _render_scene(out_dir, placements_with_item, right_path)
                     if animate:
@@ -1223,7 +1301,7 @@ def run(output_dir: "str | Path",
                     else:
                         # Worse → revert (current_yaw stays) and stop.
                         break
-            entry["rotation_3x3"] = _yaw_rotation(current_yaw)
+            entry["rotation_3x3"] = _yawed(current_yaw, upright)
             entry["yaw_deg"] = float(current_yaw)
             # Final per-item snapshot at the chosen yaw.
             final_path = place_dir / f"{type_safe}_00_final.png"
@@ -1232,6 +1310,7 @@ def run(output_dir: "str | Path",
                 anim_frames_by_type[type_safe].append(("final", final_path))
             print(f"  [rot] final yaw={current_yaw:+.1f}°")
         except Exception as e:
+            entry["rotation_3x3"] = upright
             print(f"  [rot] hill-climb failed: {e} — keeping yaw=0")
 
         # --- Commit + persist ---

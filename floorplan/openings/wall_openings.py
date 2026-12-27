@@ -10,7 +10,7 @@ Pipeline:
   4. Write walls_with_openings.obj (reuses the same .mtl as walls.obj)
 
 Usage:
-    python -m floorplan.openings.wall_openings --output-dir outputs/20260325_XXXXXX --image data/indoor_images/office5.jpg
+    python -m floorplan.openings.wall_openings --output-dir outputs/20260325_XXXXXX --image path/to/room.jpg
     python -m floorplan.openings.wall_openings --output-dir outputs/20260325_XXXXXX --no-vlm
 
 Outputs are written to outputs/20260325_XXXXXX/openings/:

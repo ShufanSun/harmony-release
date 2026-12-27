@@ -14,7 +14,7 @@ every placed-object scene GLB (already in world coordinates), then exports a
 single ``scene_full.glb`` that opens as a complete, viewable scene.
 
 Usage:
-    python object_placement/assemble_scene_glb.py --output-dir outputs/front3d/rgb_003266
+    python object_placement/assemble_scene_glb.py --output-dir outputs/my_room
 """
 from __future__ import annotations
 

@@ -2,7 +2,7 @@
 
 Each loader takes a root directory and returns ``{key: image_path}``, where
 the key is the matching identifier shared across loaders (typically the
-input image stem, e.g. ``bedroom00``, ``livingroom1``).
+input image stem, e.g. ``room_a``, ``room_b``).
 
 To add a new method:
   1. Write a function ``load_xxx(root) -> dict[str, str]``.
@@ -394,7 +394,7 @@ def load_harmony_input(root: str) -> dict[str, str]:
 
     Used as the reference (ground-truth photo) when the scenes aren't in a
     flat testing_* dir — e.g. the ablation variants under _ablations, whose
-    scene dirs each carry their own input image (``elegant/elegant.jpg`` …).
+    scene dirs each carry their own input image (``<scene>/<scene>.jpg`` …).
     """
     out: dict[str, str] = {}
     if not os.path.isdir(root):

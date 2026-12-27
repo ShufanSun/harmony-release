@@ -7,7 +7,7 @@ automatically inside place_furniture_vggt.run(); this script just applies it to
 an already-placed scene's furniture_placements.json.
 
 Usage:
-    python scripts/resolve_furniture_collisions.py --scene outputs/front3d/rgb_003084
+    python scripts/resolve_furniture_collisions.py --scene outputs/my_room
 """
 from __future__ import annotations
 

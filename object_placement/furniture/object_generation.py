@@ -33,11 +33,17 @@ import numpy as np
 import requests
 from PIL import Image
 
+from object_placement.object_traits import trait
+
 # ── Hunyuan3D API ─────────────────────────────────────────────────────────────
 HUNYUAN_SERVER = os.environ.get("HUNYUAN_SERVER", "http://localhost:8081")
 _HUNYUAN_TIMEOUT = int(os.environ.get("SCENEWEAVE_HUNYUAN_TIMEOUT", "300"))  # per-object /generate read timeout; lowered from 600 so a hung Hunyuan (glass/transparent objects deadlock the server at 0% util) fails fast instead of stalling the worker ~10min/object
 
-_FLAT_TYPES = {"carpet", "rug"}
+
+def _is_flat(obj_type: str) -> bool:
+    """Floor coverings are drawn as flat quads, not meshed."""
+    return trait(obj_type, "floor_covering")
+
 
 VLM_API_URL = "http://localhost:8080/v1/chat/completions"
 
@@ -57,6 +63,32 @@ def _hunyuan_available(server: str = HUNYUAN_SERVER) -> bool:
         return True
     except Exception:
         return False
+
+
+def _write_mesh_bytes(glb_path: Path, data: bytes) -> None:
+    """Write a received mesh next to its final name, then rename it into place.
+
+    The folder is created before the request, which takes the server ~30 s.
+    On the NFS run folders the write of the first object into a fresh
+    decorations/objects folder has failed with "No such file or directory" for
+    the GLB path itself, i.e. the folder could not be found when the answer
+    arrived, and the finished mesh was thrown away with the object.  Re-create
+    the folder and write once more before giving up, and log whether the folder
+    existed, so a recurrence can be traced.  Writing to a side file and renaming
+    also means no reader ever sees a half-written GLB."""
+    glb_path = Path(glb_path)
+    tmp = glb_path.with_name(glb_path.name + ".part")
+    for attempt in (1, 2):
+        try:
+            glb_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp.write_bytes(data)
+            os.replace(tmp, glb_path)
+            return
+        except FileNotFoundError as e:
+            if attempt == 2:
+                raise
+            print(f"  [hunyuan] write failed ({e}); folder exists={glb_path.parent.exists()} "
+                  f"— re-creating it and writing again")
 
 
 def _generate_hunyuan(image_path: Path, glb_path: Path,
@@ -87,19 +119,20 @@ def _generate_hunyuan(image_path: Path, glb_path: Path,
         try:
             # Octree resolution controls the marching-cubes density grid: higher =
             # finer, more continuous surfaces (fewer shattered fragments) at the
-            # cost of GPU/time.  Default 128; raise via SCENEWEAVE_HUNYUAN_OCTREE
-            # (e.g. 384) when a large GPU is available.
-            _octree = int(os.environ.get("SCENEWEAVE_HUNYUAN_OCTREE", "128") or 128)
+            # cost of GPU/time.  Default 256 (Hunyuan3D-2's own default); set
+            # SCENEWEAVE_HUNYUAN_OCTREE=128 for quick previews on a small GPU.
+            _octree = int(os.environ.get("SCENEWEAVE_HUNYUAN_OCTREE", "256") or 256)
             _req = {"image": img_b64, "texture": texture, "octree_resolution": _octree}
             _fc = os.environ.get("SCENEWEAVE_HUNYUAN_FACECOUNT")
             if _fc:
                 _req["face_count"] = int(_fc)
-            # Shape-diffusion steps: the server defaults to a fast preview value
-            # (5).  Raise via SCENEWEAVE_HUNYUAN_STEPS (e.g. 25) for markedly
-            # better shape fidelity; SCENEWEAVE_HUNYUAN_GUIDANCE tunes guidance.
-            _steps = os.environ.get("SCENEWEAVE_HUNYUAN_STEPS")
-            if _steps:
-                _req["num_inference_steps"] = int(_steps)
+            # Shape-diffusion steps.  30 suits the full Hunyuan3D-2 model that
+            # scripts/hunyuan_server.py serves by default; the distilled turbo
+            # model needs only ~5 (SCENEWEAVE_HUNYUAN_STEPS=5, or 0 = server default).
+            # SCENEWEAVE_HUNYUAN_GUIDANCE tunes guidance.
+            _steps = int(os.environ.get("SCENEWEAVE_HUNYUAN_STEPS", "30") or 0)
+            if _steps > 0:
+                _req["num_inference_steps"] = _steps
             _guid = os.environ.get("SCENEWEAVE_HUNYUAN_GUIDANCE")
             if _guid:
                 _req["guidance_scale"] = float(_guid)
@@ -118,7 +151,7 @@ def _generate_hunyuan(image_path: Path, glb_path: Path,
                     "likely an unmeshable (glass/transparent) object"
                 )
             resp.raise_for_status()
-            glb_path.write_bytes(resp.content)
+            _write_mesh_bytes(glb_path, resp.content)
             print(f"  [hunyuan] Saved → {glb_path}  ({len(resp.content) // 1024} KB)")
             return True
         except HunyuanUnmeshableError:
@@ -327,7 +360,7 @@ _MAX_REGEN_ATTEMPTS = 3   # max times to regenerate a rejected mesh
 def _vlm_ok(glb_path: Path, src: Path, obj_type: str,
             vlm_check: bool) -> bool:
     """Run VLM quality check if enabled. Returns True if mesh passes."""
-    if not vlm_check or obj_type in _FLAT_TYPES:
+    if not vlm_check or _is_flat(obj_type):
         return True
     qc = _vlm_mesh_quality_check(glb_path, src, obj_type)
     return qc.get("ok", True)
@@ -453,15 +486,15 @@ def run(
             continue
 
         # ── Check existing GLB ───────────────────────────────────────────────
-        if glb_path.exists() and obj_type in _FLAT_TYPES:
-            # 12-18: a rug first typed "area_rug" got a Hunyuan mesh; once re-typed as a
+        if glb_path.exists() and _is_flat(obj_type):
+            # A rug first typed "area_rug" got a Hunyuan mesh; once re-typed as a
             # rug that object-space mesh was reused as if it were a world-space carpet
             # (placed at the origin, ~0 area, so no rug in the render).  Flat types are
             # always drawn as a flat quad from their texture: never reuse a mesh here.
             print(f"  {obj_type}: flat type — ignoring existing {glb_path.name} (drawn as a flat quad)")
             seg.pop("glb_file", None)
         elif glb_path.exists():
-            if vlm_check and obj_type not in _FLAT_TYPES:
+            if vlm_check and not _is_flat(obj_type):
                 print(f"  checking existing {glb_path.name} …")
                 if _vlm_ok(glb_path, src, obj_type, vlm_check):
                     print(f"  [vlm] OK — keeping {glb_path.name}")
@@ -481,7 +514,7 @@ def run(
         # ── Flat-type early skip ─────────────────────────────────────────────
         # Carpets / rugs are always rendered as a flat quad in place_furniture
         # (_render_flat_carpet_quad), never from a generated GLB.
-        if obj_type in _FLAT_TYPES:
+        if _is_flat(obj_type):
             print(f"  flat type — handled by runtime quad renderer, "
                   f"no GLB needed (skipping)")
             continue

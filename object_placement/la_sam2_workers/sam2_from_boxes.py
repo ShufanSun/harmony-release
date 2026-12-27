@@ -29,18 +29,26 @@ import argparse
 import json
 import os
 import re
+import sys
 
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
 from lang_sam.models.sam import SAM
 
+sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..")))
+from object_placement.object_traits import trait  # noqa: E402
+
 _BG_GREY = (185, 185, 185)
 OBJ_IMG_SIZE = 768
-_WINDOW_LIKE = ("window", "door")
 _COLORS = np.array([[255, 64, 64], [64, 160, 255], [64, 220, 96], [255, 176, 32],
                     [200, 96, 255], [0, 200, 200], [255, 96, 180], [160, 160, 64],
                     [255, 128, 0], [120, 220, 255]], dtype=np.uint8)
+
+
+def _window_like(t: str) -> bool:
+    """A wall opening: keeps its full frame in the canvas."""
+    return trait(t, "wall_opening")
 
 
 def _font():
@@ -164,7 +172,7 @@ def main():
 
     dets, segments, detected = [], [], []
     for i, s in enumerate(segs):
-        ttype = s["type"]; box = s["box_px"]; win = ttype in _WINDOW_LIKE
+        ttype = s["type"]; box = s["box_px"]; win = _window_like(ttype)
         phrase = s.get("phrase", s.get("label", ttype))
         mask = masks[i].astype(bool)
         score = float(scores[i]) if i < len(scores) else 0.0

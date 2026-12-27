@@ -1,4 +1,4 @@
-"""Closed-loop lighting match on the FINAL Blender Cycles render (12-18).
+"""Closed-loop lighting match on the FINAL Blender Cycles render.
 
 Why: the VLM refine loop grades a 2D "lights-only" preview (glow halos pasted on
 the base composite), not the Cycles render the user sees, and the old exposure
@@ -54,6 +54,11 @@ def _project(cam: dict, W: int, H: int, w) -> tuple[float, float] | None:
     if z <= 0.05:
         return None
     return W / 2.0 + fx * float(v @ r) / z, H / 2.0 - fx * float(v @ u) / z
+
+
+# weakest channel of a light colour relative to its strongest: ~1900 K candlelight is
+# about (1, 0.55, 0.2) and no plausible room light is more saturated than that
+_MIN_TINT = np.array([0.45, 0.45, 0.2])
 
 
 def _measure(ref: np.ndarray, ren: np.ndarray, shell: np.ndarray):
@@ -112,7 +117,8 @@ def run(out_dir: str | Path, image_path: str | Path, sources: list[dict] | None 
             # fix (a pale floor vs dark wood): it only gates "done" while it still improves
             grid_ok = gs < 0.12 or (prev.get("gs") is not None and prev["gs"] - gs < 0.01)
             prev["gs"] = gs
-            done = abs(np.log(g)) < 0.05 and np.abs(np.log(ch)).max() < 0.03 and grid_ok
+            col_ok = np.abs(np.log(ch)).max() < 0.03 or bool(prev.get("wb_frozen"))
+            done = abs(np.log(g)) < 0.05 and col_ok and grid_ok
             if done:
                 print("[light_match] matched"); break
             if step < 1 / 16:
@@ -129,16 +135,34 @@ def run(out_dir: str | Path, image_path: str | Path, sources: list[dict] | None 
                 slope = float(np.clip((lg - prev["lg"]) / (ev - prev["ev"]), 0.2, 1.5))
             prev["ev"], prev["lg"] = ev, lg
             ev -= step * lg / slope
-            gain = (1.0 / ch) ** (1.6 * step)
+            # White balance corrects only what a light's colour can: when the shell's own
+            # colour differs (flat test walls, a wrong texture) tinting cannot match it and
+            # each pass compounded the tint (e.g. 193 iterations, gains
+            # [25.1, 0.05, 0.94], every light near pure red).  Light tints stay within a
+            # real lamp's range, and once the balance stops improving the tint is frozen.
+            cres = float(np.abs(np.log(ch)).max())
+            if prev.get("cres") is not None and cres > prev["cres"] - 0.002:
+                prev["wb_frozen"] = True
+            prev["cres"] = cres
+            if prev.get("wb_frozen"):
+                gain = np.ones(3)
+            else:
+                gain = (1.0 / ch) ** (1.6 * step)
+                nwb = wb * gain
+                nwb = nwb / nwb.max()
+                nwb = np.maximum(nwb, _MIN_TINT)
+                gain = nwb / (wb / wb.max())
             wb = wb * gain
             for coll in (L.get("point_lights", []), L.get("windows", [])):
                 for e in coll:
                     if e.get("color"):
                         c = np.array(e["color"], float) * gain
-                        e["color"] = (c / max(c.max(), 1e-6)).round(4).tolist()
+                        c = np.maximum(c / max(c.max(), 1e-6), _MIN_TINT)
+                        e["color"] = c.round(4).tolist()
             if L.get("ambient", {}).get("color"):
                 c = np.array(L["ambient"]["color"], float) * gain
-                L["ambient"]["color"] = (c / max(c.max(), 1e-6)).round(4).tolist()
+                c = np.maximum(c / max(c.max(), 1e-6), _MIN_TINT)
+                L["ambient"]["color"] = c.round(4).tolist()
             # per-light balance from the grid
             lit = []
             for s in sources:

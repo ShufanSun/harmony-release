@@ -15,11 +15,11 @@ The plane is created in the generator's convention:
 
 Usage:
     python -m object_placement.wall_mounted.generate_window_plane \\
-        --output-dir outputs/living_room9
+        --output-dir outputs/my_room
 
     # Only specific types:
     python -m object_placement.wall_mounted.generate_window_plane \\
-        --output-dir outputs/living_room9 --types window
+        --output-dir outputs/my_room --types window
 """
 
 from __future__ import annotations
@@ -541,12 +541,14 @@ def run(output_dir: str | Path,
     with open(results_p) as f:
         data = json.load(f)
 
-    target_types = set(types) if types else {"window", "door"}
+    from object_placement.object_traits import trait
+    target_types = set(types) if types else None   # None: every wall opening
 
     for seg in data.get("segments", []):
         idx      = seg.get("index")
         obj_type = seg.get("type", "")
-        if obj_type not in target_types:
+        wanted = (obj_type in target_types) if target_types else trait(obj_type, "wall_opening")
+        if not wanted:
             continue
 
         inpaint_file = seg.get("inpaint_file")

@@ -11,8 +11,8 @@ Pipeline:
 
 Usage:
     python -m object_placement.decorations.detect_missing_decorations \
-        --output-dir outputs/living_room9 \
-        --image data/indoor_images/living_room9.jpg
+        --output-dir outputs/my_room \
+        --image path/to/room.jpg
 """
 
 from __future__ import annotations
@@ -29,6 +29,7 @@ import requests
 from PIL import Image
 
 VLM_API_URL = "http://localhost:8080/v1/chat/completions"
+from object_placement.object_traits import any_trait, trait
 from object_placement.vlm_backend import vlm_post as _vlm_post
 
 
@@ -125,14 +126,12 @@ def _dedup_cross_furniture(results: list[dict],
     # Drop decoration types we never place: throw blankets drape over furniture
     # and don't reconstruct/place well as a rigid GLB (they end up as a flat slab
     # over a backrest), so exclude them entirely.
-    _SKIP_DECOR = ("throw blanket", "blanket", "throw")
     for r in results:
         before = len(r["missing_decorations"])
         r["missing_decorations"] = [
             d for d in r["missing_decorations"]
             if not (isinstance(d, dict)
-                    and any(s in (d.get("name", "").lower()) for s in _SKIP_DECOR)
-                    and "pillow" not in d.get("name", "").lower())
+                    and trait(d.get("name", ""), "drapes_over"))
         ]
         if len(r["missing_decorations"]) != before:
             print(f"[detect_decorations] dropped blanket-type item(s) on "
@@ -503,43 +502,17 @@ def run(output_dir: str | Path, image_path: str) -> Path:
         print("[detect_decorations] No furniture in placement_analysis.json.")
         return decor_dir
 
-    # Types that typically have decorations on them
-    _SURFACE_TYPES = {
-        "sofa", "chair", "armchair", "coffee_table", "dining_table",
-        "desk", "side_table", "bookcase", "cabinet", "bed",
-        # Other table/surface types that commonly hold decorations (statues,
-        # vases, candles) — without these they were skipped and their decor
-        # never detected (005212: pedestal_table statues missed).
-        "pedestal_table", "end_table", "console_table", "console",
-        "nesting_table", "nesting_side_table", "nightstand", "round_table",
-        "tv_stand", "sideboard", "dresser", "credenza", "shelf", "shelving",
-        "buffet", "chest_of_drawers", "drawer", "stand",
-        # Ottomans/poufs are seating but VERY commonly used as coffee-table
-        # surfaces (a tray, plant or books on top); without these their decor
-        # is never detected (pexels_2343465: the plant on the round ottoman was
-        # missed). Safe to add — the VLM only reports what is actually on top.
-        "ottoman", "pouf", "footstool",
-        # Fireplace mantels very commonly hold decorations (clock, candlesticks,
-        # vases, framed photos). Without this the mantel-top decor is skipped
-        # (elegant: objects on the fireplace mantel were missed).
-        "fireplace", "mantel", "mantelpiece",
-        # Bathroom / workshop surfaces.  Without these the bathroom's vanity
-        # (soap, toiletries), bathtub (bath caddy tray), toilet and stool (small
-        # plant) were skipped, and every decoration on them was then dropped as
-        # "no-furniture" because its support was never in the analysis.
-        "vanity", "bathtub", "bath", "toilet", "sink", "counter", "worktop",
-        "stool", "bench", "workbench", "table", "trolley", "cart",
-    }
+    # Furniture that decorations sit on: anything items are placed on, plus
+    # seating and beds (pillows, throws).
+    def _is_surface(t: str) -> bool:
+        return any_trait(t, "holds_items", "table", "storage_box", "seating", "bed")
 
     # Filter to surface types and build unique labels
     type_counters: dict[str, int] = {}
     surface_items = []
     for item in furniture_items:
         ftype = item["type"]
-        # Substring match so compound/variant labels are still recognised as
-        # surfaces (004992: "nesting_coffee_table_set" contains "coffee_table" but
-        # failed the exact-set test, so its vases/books were never detected).
-        if not any(k in ftype for k in _SURFACE_TYPES):
+        if not _is_surface(ftype):
             print(f"[detect_decorations] Skipping {item['index']:02d} {ftype} "
                   f"— not a surface type")
             continue
@@ -599,19 +572,14 @@ def run(output_dir: str | Path, image_path: str) -> Path:
 
         missing = vlm_result.get("missing_decorations", [])
         # Cushions are part of the sofa/chair — skip them
-        _SKIP_NAMES = {"cushion", "cushions", "seat cushion", "seat cushions",
-                       "back cushion", "back cushions",
-                       "folded towel", "folded towels", "towel", "towels"}
 
         def _skip_decor(nm: str) -> bool:
             nm = nm.lower().strip()
-            if nm in _SKIP_NAMES:
+            if trait(nm, "furniture_part") or trait(nm, "drapes_over"):
                 return True
-            # Floor / standing / tripod lamps are FLOOR FURNITURE, not tabletop
-            # decorations — they are handled by the furniture stage and must not
-            # be placed on a table here.  (Small table/desk lamps that genuinely
-            # sit on a surface are kept.)
-            if "floor lamp" in nm or "standing lamp" in nm or "tripod lamp" in nm:
+            # Floor-standing lights are furniture, handled by the furniture
+            # stage, not tabletop decorations.  (Table/desk lamps are kept.)
+            if trait(nm, "light_source") and trait(nm, "floor_furniture"):
                 return True
             return False
 

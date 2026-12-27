@@ -25,11 +25,11 @@ Four stages in order:
 Usage
 -----
   python -m floorplan.pipeline \\
-      --image  data/indoor_images/office5.jpg \\
-      --output outputs/office5_pipeline
+      --image  path/to/room.jpg \\
+      --output outputs/my_room
 
   from floorplan.pipeline import run_pipeline
-  run_pipeline("data/indoor_images/office5.jpg", "outputs/office5_pipeline")
+  run_pipeline("path/to/room.jpg", "outputs/my_room")
 """
 from __future__ import annotations
 
@@ -274,6 +274,17 @@ def _run_stage2(image_path: str, out: Path,
                 print(f"[stage2] Falling back to Stage-1 camera.")
                 return str(fallback)
             raise
+        finally:
+            # VGGT runs once, in this process, and PyTorch's allocator kept its ~7.6 GB
+            # reserved for the rest of the run: four runs on one GPU left too little for
+            # segmentation (OOM, then a run with no objects).  Hand it back now.
+            try:
+                import gc, torch
+                gc.collect()
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+            except Exception:
+                pass
 
     # ── Manhattan + VLM alignment ─────────────────────────────────────────────
     if cam_vggt_path.exists():
@@ -1026,6 +1037,23 @@ def _mean_luma(path: str, ignore_rgb: tuple[int, int, int] | None = None) -> flo
     return float(y.mean())
 
 
+def _assess_brightness(l_render: float, l_ref: float, reference_path: str,
+                       render_path: str) -> str:
+    """Render vs photo light level: 'too_dark' | 'too_bright' | 'ok'.
+
+    Mean luminance (background ignored) answers this directly, so no VLM call is
+    made: the old check sent two full-size images per iteration to ask the same
+    question (~3k image tokens a call).  Within
+    +-10 % of the photo is 'ok', the same band the VLM prompt used.
+    SCENEWEAVE_BRIGHTNESS_CHECK=vlm restores the VLM judgement."""
+    import math, os
+    if os.environ.get("SCENEWEAVE_BRIGHTNESS_CHECK", "luma") == "vlm" or not (
+            l_ref > 0 and math.isfinite(l_ref)):
+        return _vlm_assess_lighting(reference_path, render_path)
+    r = l_render / l_ref
+    return "ok" if 0.9 <= r <= 1.1 else ("too_dark" if r < 0.9 else "too_bright")
+
+
 def _run_stage4(out: Path, camera_path: str, image_path: str) -> str:
     """
     Render the room with the VGGT-aligned camera and Qwen-generated textures,
@@ -1090,10 +1118,10 @@ def _run_stage4(out: Path, camera_path: str, image_path: str) -> str:
         if not _render(intensity, ambient):
             return ""
         l_r = _mean_luma(str(render_path), bg)
-        verdict = _vlm_assess_lighting(image_path, str(render_path))
+        verdict = _assess_brightness(l_r, l_ref, image_path, str(render_path))
         history.append((round(intensity, 4), round(ambient, 4), round(l_r, 1), verdict))
         print(f"[stage4] iter {it}: intensity={intensity:.3f} ambient={ambient:.3f}  "
-              f"luma render/photo={l_r:.1f}/{l_ref:.1f}  VLM={verdict}")
+              f"luma render/photo={l_r:.1f}/{l_ref:.1f}  check={verdict}")
         if verdict == "ok":
             break
         # nothing brighter (darker) can be rendered: the render is already white (black)

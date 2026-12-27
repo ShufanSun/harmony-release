@@ -29,7 +29,7 @@ The rotation below maps +Z → wall inward normal.
 Usage:
     python -m object_placement.wall_mounted.wall_mounted_object_placement \\
         --output-dir outputs/<timestamp> \\
-        --image data/indoor_images/office5.jpg
+        --image data/indoor_images/my_room.jpg
 """
 
 from __future__ import annotations
@@ -351,17 +351,16 @@ def estimate_size_and_wall(
     except Exception as e:
         print(f"[placement] VLM call failed for {obj.get('type','?')}: {e}")
 
-    # Fallback defaults per object type
-    defaults = {
-        "window": dict(wall="back",  width_m=1.0, height_m=1.5, depth_m=0.08),
-        "door":   dict(wall="back",  width_m=0.9, height_m=2.1, depth_m=0.06),
-        "shelf":  dict(wall="left",  width_m=1.0, height_m=0.03, depth_m=0.3),
-        "art":    dict(wall="back",  width_m=0.5, height_m=0.5, depth_m=0.03),
-        "mirror": dict(wall="back",  width_m=0.6, height_m=0.9, depth_m=0.03),
-        "tv":     dict(wall="back",  width_m=1.2, height_m=0.7, depth_m=0.08),
-        "light":  dict(wall="left",  width_m=0.2, height_m=0.4, depth_m=0.15),
-    }
-    fb = defaults.get(obj.get("type", "other"), dict(wall="back", width_m=0.4, height_m=0.4, depth_m=0.05))
+    # Fallback size from the object's typical size; flat wall things stay thin
+    from object_placement.object_traits import any_trait, typical_size_m
+    _t = obj.get("type", "other")
+    fb = dict(wall="back", width_m=0.4, height_m=0.4, depth_m=0.05)
+    _sz = typical_size_m(_t)
+    if _sz:
+        _w, _d, _h = (max(float(v), 0.01) for v in _sz)
+        if any_trait(_t, "wall_opening", "flat_on_wall", "framed_art", "window_covering"):
+            _d = min(_d, 0.08)
+        fb.update(width_m=_w, height_m=_h, depth_m=_d)
     print(f"[placement] Using fallback size for {obj.get('type','?')}: {fb}")
     return fb
 
@@ -607,7 +606,8 @@ def _rasterize_tri(
     v0 = p1 - p0
     v1 = p2 - p0
     denom = float(v0[0] * v1[1] - v0[1] * v1[0])
-    if abs(denom) < 0.5:
+    # Only a degenerate triangle is skipped; a sub-pixel one still draws (below).
+    if abs(denom) < 1e-9:
         return
 
     ys, xs = np.mgrid[ymin:ymax+1, xmin:xmax+1]
@@ -617,6 +617,12 @@ def _rasterize_tri(
     t = (qy * v0[0] - qx * v0[1]) / denom
     mask = (s >= 0) & (t >= 0) & (s + t <= 1.0)
     if not mask.any():
+        if abs(denom) >= 2.0:
+            return
+        pxc = int(np.floor(pts2d[:, 0].mean() + 0.5))
+        pyc = int(np.floor(pts2d[:, 1].mean() + 0.5))
+        if 0 <= pxc < W and 0 <= pyc < H:
+            buf[pyc, pxc] = np.clip(rgb * light, 0, 255).astype(np.uint8)
         return
 
     color = np.clip(rgb * light, 0, 255).astype(np.uint8)

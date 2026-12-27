@@ -32,7 +32,7 @@ import os
 import numpy as np
 from PIL import Image
 
-from sam2_from_boxes import (SAM, _WINDOW_LIKE, _overlay, _save_canvas,
+from sam2_from_boxes import (SAM, _window_like, _overlay, _save_canvas,
                              _save_crop, _save_mask_rgba, _slug)
 
 _DIRS = {"wall_mounted": "wall_mounted", "furniture": "furniture",
@@ -47,6 +47,7 @@ import sys
 from PIL import ImageDraw, ImageFont
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..")))
+from object_placement.object_traits import any_trait, stays_with_support, trait  # noqa: E402
 
 _LEVELS = ("wall_mounted", "ceiling", "furniture", "decoration")
 if os.environ.get("SCENEWEAVE_SCENE_OUTDOOR") == "1":     # outdoor: buildings level
@@ -150,6 +151,23 @@ def _merge_masks(boxes):
     return kept
 
 
+def _merge_into_seat(o):
+    """A soft textile (pillow, throw) resting on a seat or bed is part of that piece,
+    as la_scene_boxes rule 4a decides for detected boxes: its pixels join the seat's
+    mask so the seat is meshed with it, instead of a separate copy as a decoration
+    next to a seat mesh with a hole where it was.  True when merged.
+
+    stays_with_support() is the one rule for this: the furniture edit
+    (inpaint_furniture) cuts every OTHER item on a piece out of its reference,
+    so an item is either merged here or placed separately, never both."""
+    sup = o.get("_sup")
+    if sup is None or not stays_with_support(o["label"], sup["label"]):
+        return False
+    sup["_mask"] = sup["_mask"] | o["_mask"]
+    print(f"   {o['label']!r} is part of {sup['label']!r} — merged into its mask")
+    return True
+
+
 def _support_of(b, boxes):
     """Furniture whose mask is right under the decoration's base."""
     m = b["_mask"]; ys, xs = np.where(m)
@@ -223,6 +241,8 @@ def _recover_points(sam, image_np, img, boxes, max_new=8):
             o["_sup"] = _support_of(o, boxes)
             if o["_sup"] is None:
                 print(f"   [recover] {name}: decoration with no furniture under it — skip"); continue
+            if _merge_into_seat(o):
+                covered |= m; continue
         covered |= m; new.append(o)
         print(f"   [recover] + {name} ({level}) from point ({px:.0f},{py:.0f}) sam2={sc[k]:.2f}")
     return new
@@ -276,7 +296,7 @@ def _everything(sam, image_np, img, boxes, max_cand=20):
                         picked[i]["_mask"], picked[i]["_score"], "EVERYTHING")
         if o["level"] == "decoration":
             o["_sup"] = _support_of(o, boxes)
-            if o["_sup"] is None:
+            if o["_sup"] is None or _merge_into_seat(o):
                 continue
         new.append(o); print(f"   [everything] + {o['label']} ({o['level']})")
     return new
@@ -319,6 +339,20 @@ def main():
     # ── optional extra pass: VLM names a point on anything still uncovered ───
     if not args.no_verify and os.environ.get("SCENEWEAVE_SCENE_RECOVER", "0") == "1":
         boxes += _recover_points(sam, image_np, img, boxes)
+    # Detected decorations follow the same rule as the found-later ones above:
+    # an item that is part of its support joins the support's mask instead of
+    # becoming a decoration.  la_scene_boxes rule 4a only catches boxes lying
+    # mostly inside the seat's box; one that sticks out was emitted as a
+    # decoration AND kept in the seat's reference by the furniture edit.
+    _kept = []
+    for b in boxes:
+        if b["level"] == "decoration":
+            if b.get("_sup") is None:
+                b["_sup"] = _support_of(b, boxes)
+            if _merge_into_seat(b):
+                continue
+        _kept.append(b)
+    boxes = _kept
     for i, b in enumerate(boxes):
         b["index"] = i
     for b in boxes:
@@ -333,7 +367,7 @@ def main():
         claimed = np.zeros((h, w), bool)
         for i in sorted(range(len(boxes)), key=lambda i: area[i]):
             before = int(masks[i].sum())
-            if boxes[i]["type"] in _WINDOW_LIKE:   # a window keeps its full frame
+            if _window_like(boxes[i]["type"]):   # a window keeps its full frame
                 claimed |= masks[i]; continue
             masks[i] &= ~claimed
             claimed |= masks[i]
@@ -364,7 +398,7 @@ def main():
         stem = f"decor_{k:02d}_{_slug(phrase)}" if lvl == "decoration" else f"segment_{k:02d}_{_slug(ttype)}"
         mask_file, canvas_file = f"{stem}_mask.png", f"{stem}_canvas.png"
         _save_mask_rgba(image_np, mask, os.path.join(seg_dir, mask_file))
-        _save_canvas(image_np, mask, box, os.path.join(seg_dir, canvas_file), ttype in _WINDOW_LIKE)
+        _save_canvas(image_np, mask, box, os.path.join(seg_dir, canvas_file), _window_like(ttype))
         cov = round(float(mask.mean()), 4)
         if lvl == "decoration":
             sup = boxes[b["support"]] if b.get("support") is not None else None

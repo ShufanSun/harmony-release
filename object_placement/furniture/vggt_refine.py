@@ -120,7 +120,7 @@ def _front_surface_anchor(points: np.ndarray, fwd_world: np.ndarray,
     mesh exposes — a different subset of the same object.  Differencing two
     centroids therefore folds the object's own depth extent and its occlusion
     pattern into what is supposed to be a pure position delta, which is why
-    office8's depth corrections collapsed to 2-3 cm of noise.
+    depth corrections collapsed to 2-3 cm of noise.
 
     The near face is the one quantity the segmentation mask faithfully
     preserves in BOTH clouds, so anchor on it: take the points inside the
@@ -310,7 +310,7 @@ def compute_pseudo_to_metric_polyfit(scene_dir: Path | str,
     valid_pd = (pd_pix > 0) & np.isfinite(pd_pix)
     # Only bare room-shell pixels: a furniture pixel's VGGT depth is the
     # object's, but the ray-cast gives the wall behind it, which pairs two
-    # different surfaces and bends the fit (bathroom R^2 = 0.45).
+    # different surfaces and bends the fit (R^2 = 0.45 in one room).
     if os.environ.get("SCENEWEAVE_VGGT_SHELL_ONLY", "1") == "1":
         _obj = _object_union_mask(scene_dir, pseudo_depth.shape)
         if (~_obj).mean() > 0.05:
@@ -747,7 +747,7 @@ def refine_placement(p: dict, entry: dict, scene_dir: Path | str, calib: dict | 
     # ── evidence-weighted blend ──────────────────────────────────────────────
     # `blend` was a flat constant, so a prediction backed by 1,935 surviving
     # points was trusted exactly as much as one backed by 168,566.  Both of
-    # those are real: living_room8's floor lamp (1,935) and pexels_2343465's
+    # those are real: a floor lamp (1,935) and an
     # armchair (168,566) each had their VGGT correction halved by the same 0.5.
     # That is backwards — the whole reason to discount VGGT is uncertainty, and
     # the inlier count is a direct measure of how much surface the mask actually
@@ -851,7 +851,7 @@ def _main_calibration_only() -> None:
     import argparse
     ap = argparse.ArgumentParser(description=_main_calibration_only.__doc__)
     ap.add_argument("--output-dir", required=True,
-                    help="Scene dir (e.g. outputs/office8_animation)")
+                    help="Scene dir (e.g. outputs/my_room)")
     args = ap.parse_args()
     calib = compute_vggt_calibration(args.output_dir)
     if calib is None:

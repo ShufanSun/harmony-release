@@ -14,7 +14,7 @@ Pipeline:
 
 Usage:
     python -m object_placement.decorations.inpaint_decorations \
-        --output-dir outputs/living_room9
+        --output-dir outputs/my_room
 """
 
 from __future__ import annotations
@@ -43,6 +43,7 @@ from Qwen.image_edit_adapter import edit_image as _edit_image
 EDIT_API_URL = "http://localhost:8000/generate"   # legacy; routed via adapter
 VLM_API_URL  = "http://localhost:8080/v1/chat/completions"
 from object_placement.vlm_backend import vlm_post as _vlm_post
+from object_placement.prompt_text import shorten
 OBJ_IMG_SIZE = 768
 EDIT_STEPS   = 30
 MAX_RETRIES  = 1
@@ -208,6 +209,64 @@ def _load_decoration_descriptions(decor_dir: Path) -> dict[tuple[int, str], str]
     return lookup
 
 
+# ── Placement context in a description ───────────────────────────────────────
+
+# Where an item sits is placement context, not appearance: "a vase on the
+# sideboard" makes the generator draw the sideboard too.  Which phrases are
+# placement is decided per scene, with no list of furniture names:
+#   * a phrase after a placement preposition with a definite article ("on the
+#     ...", "against its ...") always points at something in the scene;
+#   * after any locative preposition ("in", "at", ...) a phrase is placement when
+#     it names one of THIS scene's objects (its furniture labels) or the room's
+#     own structure.
+# "in"/"at" + "the" alone is not enough: "in the style of", "at the base" describe
+# the item itself.
+_PLACE_PREPS = (r"on\s+top\s+of|on|atop|onto|upon|against|leaning\s+against|along|"
+                r"alongside|near|beside|next\s+to|behind|under|underneath|beneath|by|over|across")
+_ANY_PREPS = _PLACE_PREPS + r"|in|inside|at|within"
+_DEFINITE = re.compile(r"^(?:the|its|their|this|that)\b", re.IGNORECASE)
+# The room's own structure (every scene has it) and generic stand-ins for "the
+# piece it rests on"; these are not object types.
+_ROOM_STRUCTURE = ("floor", "wall", "ceiling", "corner", "room", "surface", "furniture")
+_LOCATIVE = re.compile(
+    r"\s*,?\s*(?:(?:arranged|placed|set|sitting|resting|lying|standing|propped|"
+    r"positioned|located|draped|leaning)\s+)?\b(?P<prep>" + _ANY_PREPS + r")\s+"
+    r"(?P<tail>[^,.;:]*)", re.IGNORECASE)
+_PLACE_ONLY = re.compile(r"^(?:" + _PLACE_PREPS + r")$", re.IGNORECASE)
+
+
+def _scene_words(scene_labels) -> set[str]:
+    """Nouns that name this scene's objects or the room: every label and its
+    head noun ("side table" -> "side table", "table")."""
+    out = set(_ROOM_STRUCTURE)
+    for lab in scene_labels or ():
+        words = re.findall(r"[a-z]+", str(lab).lower())
+        if words:
+            out.add(" ".join(words))
+            if len(words[-1]) >= 3:
+                out.add(words[-1])
+    return out
+
+
+def _strip_scene_context(description: str, scene_labels=()) -> str:
+    """Drop placement phrases ("on the sofa", "leaning against the wall", "in
+    the bookcase", "arranged along the backrest") from a decoration
+    description; see the note above _PLACE_PREPS."""
+    if not description:
+        return description
+    words = sorted(_scene_words(scene_labels), key=len, reverse=True)
+    names = re.compile(r"\b(?:" + "|".join(re.escape(w).replace(r"\ ", r"\s+") for w in words)
+                       + r")(?:e?s)?\b", re.IGNORECASE)
+
+    def _drop(m):
+        tail = m.group("tail").strip()
+        prep = re.sub(r"\s+", " ", m.group("prep"))
+        if (_PLACE_ONLY.match(prep) and _DEFINITE.match(tail)) or names.search(tail):
+            return ""
+        return m.group(0)
+    return _LOCATIVE.sub(_drop, description).strip().rstrip(",. ")
+
+
 # ── Inpainting ───────────────────────────────────────────────────────────────
 
 _GLOBAL_NEG = (
@@ -351,7 +410,7 @@ def _call_edit(
     colour = _extract_crop_colour(canvas) if (canvas is not None and not text_only) else None
     prompt = _build_inpaint_prompt(phrase, description, text_only,
                                    use_crop=use_crop, colour=colour)
-    print(f"    colour(ref pixels)={colour}  prompt: {prompt[:110]}…")
+    print(f"    colour(ref pixels)={colour}  prompt: {shorten(prompt, 220)}")
 
     neg = _TEXT_ONLY_NEG if text_only else _GLOBAL_NEG
     payload: dict = {
@@ -554,6 +613,16 @@ def run(output_dir: str | Path, no_vlm: bool = False,
     # Load original descriptions from decoration_analysis.json (full-res ref)
     # These are much better than re-describing blurry segmented crops.
     deco_descs = _load_decoration_descriptions(decor_dir)
+    # This scene's furniture labels: a description phrase naming one of them is
+    # placement context (see _strip_scene_context)
+    scene_labels = [str(s.get("furniture_type") or "") for s in segments]
+    try:
+        _fr = json.loads((out_dir / "furniture" / "segment_results.json").read_text())
+        for _s in _fr.get("segments", []):
+            scene_labels += [str(_s.get(k) or "") for k in ("type", "label", "phrase")]
+    except Exception:
+        pass
+    scene_labels = sorted({l for l in scene_labels if l})
 
     for seg in segments:
         seg_idx = seg["seg_index"]
@@ -630,8 +699,8 @@ def run(output_dir: str | Path, no_vlm: bool = False,
                     break
         if not description:
             description = obj_desc
-        # 12-18: a text-driven regeneration with only the bare name ("pizza box")
-        # invents the object: the living room's EMPTY open white cardboard pizza box
+        # A text-driven regeneration with only the bare name ("pizza box")
+        # invents the object: an EMPTY open white cardboard pizza box
         # came back as a dark-grey box holding a pepperoni pizza.  Describe what the
         # photo crop actually shows, and let that description own the colour.
         _vlm_desc = False
@@ -650,17 +719,9 @@ def run(output_dir: str | Path, no_vlm: bool = False,
         if description:
             # 1. Remove everything after a colon (often "two X and two Y, arranged...")
             description = re.sub(r'\s*:.*$', '', description, flags=re.IGNORECASE).strip()
-            # 2. Strip "on/in/at/near/placed on/arranged on the <furniture word>"
-            _FURN_WORDS = (
-                r'sofa|couch|chair|armchair|table|desk|shelf|shelves|cabinet|bookcase|'
-                r'backrest|back rest|armrest|arm rest|seat|cushion|bed|dresser|'
-                r'furniture|surface|floor|wall|corner|room'
-            )
-            description = re.sub(
-                r'\s*,?\s*(arranged\s+)?(placed\s+)?(on|in|at|near|along|against|'
-                r'leaning\s+against)\s+(the\s+)?(' + _FURN_WORDS + r')[\w\s-]*',
-                '', description, flags=re.IGNORECASE
-            ).strip().rstrip(',. ')
+            # 2. Strip placement phrases naming this scene's objects or the room
+            #    ("on the sofa", "in the bookcase", "leaning against the wall")
+            description = _strip_scene_context(description, scene_labels + [ftype])
             # 3. Strip positional phrases ("on the left/right/center side of the...")
             description = re.sub(
                 r'\s*(on|at|near|placed on|placed at|located on|in)\s+the\s+'
@@ -800,6 +861,7 @@ def run(output_dir: str | Path, no_vlm: bool = False,
         #     generic-noun bias to dominate identity.
         best_result = None
         best_score = 0
+        passed = False
 
         for attempt in range(MAX_RETRIES + 1):
             cur_cfg = cfg * (0.8 if attempt > 0 and best_score >= 3 else 1.0)
@@ -840,7 +902,22 @@ def run(output_dir: str | Path, no_vlm: bool = False,
                 best_result = result
 
             if ok:
+                passed = True
+                best_result = result
                 break
+
+        # No attempt passed the check: never mesh a rejected edit (see the furniture
+        # stage); use the clean cut-out when there is one, else skip the object.
+        # SCENEWEAVE_FAILED_EDIT=best restores the old behaviour.
+        if (not passed and best_result is not None
+                and os.environ.get("SCENEWEAVE_FAILED_EDIT", "cutout").lower() != "best"):
+            if canvas is not None:
+                print(f"    no edit passed the quality check (best score={best_score}) — "
+                      f"using the clean cut-out")
+                best_result = canvas
+            else:
+                print(f"    no edit passed the quality check and there is no cut-out — skipping")
+                best_result = None
 
         if best_result is None:
             print(f"    all attempts failed — skipping")

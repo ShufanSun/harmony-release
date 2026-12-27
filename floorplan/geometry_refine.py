@@ -154,7 +154,7 @@ def _fit_planes(scene):
     # plus whether the BACK wall (not a side wall) actually reaches that edge —
     # so a frontal back wall running off-frame is extended, but a corner is not.
     # Use the BOX back-wall plane z=lo[2] (the plane render_room actually draws),
-    # NOT the depth-measured back_z — when depth scale is off (rgb_008298 back_z
+    # NOT the depth-measured back_z — when depth scale is off (e.g. back_z
     # 0.5 vs box 0) the edge extent must still match the rendered geometry.
     zb = lo[2]
 
@@ -238,7 +238,7 @@ def refine_geometry(scene, dry_run=False, use_depth=True, max_iters=4,
     trustworthy when the camera is INSIDE the box; on the raw calibration the
     camera is often outside, so pass 1 fixes camera-inside (re-origin) and the
     depth extents are then re-evaluated on the corrected box in pass 2 (e.g.
-    rgb_005476: pass1 distrusts depth + re-origins, pass2 fires edge-R). The box
+    pass1 distrusts depth + re-origins, pass2 fires edge-R). The box
     grows monotonically (extend-only), so this converges; max_iters caps it.
 
     strip_openings: remove window/door features from the metadata. True for the
@@ -284,7 +284,7 @@ def _refine_once(scene, dry_run=False, use_depth=True, strip_openings=True):
     # places any IN-FRAME wall corner correctly. If the current left/right back
     # corner projects inside the frame, the calibration captured a real corner
     # there — extending that side outward would shove the corner off-frame and
-    # flatten the room (rgb_004411 left, rgb_004587 left+right). Only a side
+    # flatten the room. Only a side
     # whose corner is off-frame (wall runs to/past the image edge) may be
     # extended. Use the ORIGINAL calibrated box for this test.
     _W = int(cam["width_px"]); _H = int(cam["height_px"])
@@ -332,13 +332,13 @@ def _refine_once(scene, dry_run=False, use_depth=True, strip_openings=True):
             # EXTEND-ONLY: depth may only grow the box, never shrink it (a
             # furniture-contaminated fit would cut real wall). Plane extends are
             # gated by the visible-corner test — never push an in-frame corner
-            # off-frame (rgb_004587 left).
+            # off-frame.
             # A VERY strong side-wall plane (≫ furniture pixel counts) overrides
             # the visible-corner gate: when depth reliably sees a big receding side
             # wall BEYOND the box edge, the calibration's in-frame corner is simply
-            # short and the back wall must extend out to that real wall (rgb_007467
+            # short and the back wall must extend out to that real wall (e.g.
             # left_x -1.52, n_left 71k → corner moves 0.382→0.169, matching the
-            # photo). The 40k threshold keeps furniture out (rgb_004587 lamp n 14k).
+            # photo). The 40k threshold keeps furniture out (e.g. a lamp at n 14k).
             strongL = (planes["n_left"] or 0) > 40000
             strongR = (planes["n_right"] or 0) > 40000
             if ((not visL or strongL) and planes["left_x"] is not None and planes["n_left"] > MIN_WALL_PX
@@ -356,7 +356,7 @@ def _refine_once(scene, dry_run=False, use_depth=True, strip_openings=True):
         # Edge-calc needs only the box back-wall plane + camera + the normal-based
         # reach signal — NOT a trustworthy back_z. So allow it whenever the back
         # wall is strongly frontal (many back-normal pixels), even if back_ok is
-        # False because the depth scale/offset is wrong (rgb_008298).
+        # False because the depth scale/offset is wrong.
         if back_ok or (planes["n_back"] or 0) > 150000:
             # EDGE-CALC — a FRONTAL back wall that calibration cut short: depth
             # says the back wall reaches the frame edge (reach*), yet the box puts
@@ -365,14 +365,14 @@ def _refine_once(scene, dry_run=False, use_depth=True, strip_openings=True):
             # enough pixels AND lies at/beyond the box edge; if those "side" pixels
             # sit well INSIDE the room they are furniture (a chair/screen), not a
             # wall — n_side alone can't tell them apart, the plane POSITION can:
-            #   rgb_004411 left_x 0.04 ≈ edge → real wall → protect (keep corner)
-            #   rgb_004587 left_x -1.07 beyond edge → real wall → protect
-            #   rgb_005011 left_x 1.56 / rgb_004980 left_x 1.57 → 1.5 m inside →
+            #   left_x 0.04 ≈ edge → real wall → protect (keep corner)
+            #   left_x -1.07 beyond edge → real wall → protect
+            #   left_x 1.56 / 1.57 → 1.5 m inside →
             #     furniture, not a wall → extend the frontal back wall to the edge.
             # A genuine side-wall corner sits in a BAND around the box edge. A
-            # plane well INSIDE the room is furniture (rgb_005011/004980); a plane
+            # plane well INSIDE the room is furniture; a plane
             # well BEYOND the box edge means the box is too narrow and the back
-            # wall should still extend out to it (rgb_005516 right_x 5.39 vs hi
+            # wall should still extend out to it (e.g. right_x 5.39 vs hi
             # 4.8). Only a plane near the edge is a real corner to protect. (A real
             # corner that genuinely sits beyond — a thin side sliver — has
             # reach*=False, which independently blocks the edge extend.)
@@ -382,15 +382,15 @@ def _refine_once(scene, dry_run=False, use_depth=True, strip_openings=True):
                          and abs(planes["right_x"] - hi[0]) <= 0.5)
             # FRONTAL-DOMINANT (n_back ≫ n_sides AND back wall reaches both edges):
             # the room is a flat frontal wall, not a corner. Any weak side-plane
-            # pixels (even sitting near an edge — rgb_007406 left_x 0.02 n 6.6k) are
+            # pixels (even sitting near an edge — e.g. left_x 0.02 n 6.6k) are
             # noise/furniture, NOT real corners. WIDEN the back wall to the frame
             # edges (edge-calc) to fill the correct length while KEEPING the
             # calibrated depth/orthography — what the user asked for. (Earlier this
             # rescaled DEPTH instead, which wrongly changed the orthography.)
             # Require BOTH side walls weak — a true frontal room has no strong side
-            # wall. (rgb_004411 is a CORNER with a 46k-px real left wall yet a huge
-            # back wall, so an n_back/n_sides ratio test wrongly called it frontal
-            # and flattened its corner; the max-side-wall test excludes it.)
+            # wall. (A CORNER with a 46k-px real left wall yet a huge
+            # back wall can fool an n_back/n_sides ratio test into calling it frontal
+            # and flattening its corner; the max-side-wall test excludes it.)
             _nb = planes["n_back"] or 0
             _maxside = max(planes["n_left"] or 0, planes["n_right"] or 0)
             if planes["reachL"] and planes["reachR"] and _nb > 150000 and _maxside < 20000:

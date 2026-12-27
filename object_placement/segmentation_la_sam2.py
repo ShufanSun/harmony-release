@@ -167,3 +167,14 @@ def run_scene(output_dir: str | Path, image_path: str | Path,
     _run(cmd2, cwd=_WORKERS_DIR)
     print(f"[la-sam2] unified scene segmentation → {scene_dir}")
     return scene_dir
+
+
+def run_add_segments(request_json: str | Path, result_json: str | Path) -> Path:
+    """Box-prompted SAM2 masks for objects ADDED to a finished segmentation
+    (sam2_add_segments.py in the SAM2 env).  Writes only the files the request
+    names; the caller appends the segments to the contract."""
+    request_json = Path(request_json).resolve()
+    result_json = Path(result_json).resolve()
+    _run([_env_python(_SAM2_ENV), "sam2_add_segments.py", "--request", str(request_json),
+          "--out", str(result_json), "--sam-type", _SAM2_TYPE], cwd=_WORKERS_DIR)
+    return result_json

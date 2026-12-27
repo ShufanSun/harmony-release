@@ -34,6 +34,8 @@ import numpy as np
 from PIL import Image
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..")))
+from object_placement.object_traits import any_trait  # noqa: E402
 import la_pipeline_segment as L  # reuse LA detect / parse / verify / type map
 
 
@@ -70,8 +72,8 @@ def _dedup_groups(boxes, iou_thr=0.7):
     The detector names one object under several query types (a dining table
     comes back as 'coffee table', 'dining table' AND 'table'). Keeping only the
     first label lets query-list order pick the name, and the VLM verify then
-    rejects a real object for being the wrong KIND (living_room_01 lost its
-    dining table as a 'coffee table'). Returns the kept boxes, each with an
+    rejects a real object for being the wrong KIND (e.g. a dining table
+    lost as a 'coffee table'). Returns the kept boxes, each with an
     'alt_labels' list (most specific first) for verify to try in turn."""
     kept = []
     for b in boxes:
@@ -92,20 +94,26 @@ def _tile_pass(worker, img, types, boxes, temperature):
     containers, split side-by-side pairs. Returns the new box list."""
     w, h = img.size
     _W, _H = w, h
-    _n0 = len(boxes)
-    boxes = [b for b in boxes if (b["box_px"][2] - b["box_px"][0]) <= 0.8 * _W]
-    _giveup = _n0 - len(boxes)
+    # A "give-up" box (the detector boxing the whole floor for a type it cannot single
+    # out) is recognised by what the tiles find inside it, not by its width: a real
+    # piece can span the frame too (e.g. a sectional sofa across the whole photo
+    # was dropped as a give-up box, the room had no sofa, its cushions became floor
+    # furniture and the room was scaled to a 7 m ceiling).  Wide boxes stay; the
+    # container check below drops one that holds 2+ separately found pieces, and the
+    # VLM verify judges what is left.
+    _wide = {id(b) for b in boxes if (b["box_px"][2] - b["box_px"][0]) > 0.8 * _W}
+    _giveup = 0
     _extra = []
     # wide overlaps: any piece narrower than ~25% of the frame lies whole
-    # inside at least one crop (living_room_08's 2nd coffee table started
-    # exactly on a 0.6W cut and was lost)
+    # inside at least one crop (a piece starting exactly on a 0.6W cut
+    # was otherwise lost)
     for _tn, _x0, _x1 in (("left", 0, int(0.45 * _W)),
                           ("centre", int(0.2 * _W), int(0.8 * _W)),
                           ("right", int(0.55 * _W), _W)):
         _crop = img.crop((_x0, 0, _x1, _H))
         _cw = _x1 - _x0
         # Box coords come back normalised (0-1000), so the crop can be
-        # downsized freely — office8 (3000x2250) ran the GPU out of memory
+        # downsized freely — a 3000x2250 photo ran the GPU out of memory
         # on full-resolution crops and the whole tile pass was skipped.
         _f = _TILE_MAX_SIDE / max(_crop.size)
         if _f < 1.0:
@@ -137,9 +145,14 @@ def _tile_pass(worker, img, types, boxes, temperature):
     _drop = set()
     for i, g in enumerate(boxes):
         G = g["box_px"]
+        # Things rest on a rug, a table, a shelf, a seat or a bed, so its box
+        # holding separately found pieces is expected -- it is never a group
+        # box (rugs and sofas were dropped that way).
+        if any_trait(g.get("label", ""), "floor_covering", "holds_items", "seating", "bed"):
+            continue
         # Same-label boxes inside G are tile fragments of G itself (the
         # sofa's crop detections), not other pieces — they never make G
-        # a container (living_room_08 lost its sofa that way).
+        # a container (a sofa was lost that way).
         subs = [s["box_px"] for j, s in enumerate(boxes)
                 if j != i and _area(s["box_px"]) * 1.5 <= _area(G)
                 and s.get("label") != g.get("label")
@@ -152,7 +165,7 @@ def _tile_pass(worker, img, types, boxes, temperature):
             _drop.add(i)
     # Split: a box holding ONE same-label piece flush with its left or
     # right side, and at least 1.6x wider, is two side-by-side pieces the
-    # detector boxed together (living_room_08: the nesting coffee tables
+    # detector boxed together (e.g. nesting coffee tables
     # [501..1095] vs the left one [501..774] found alone) — the remainder
     # becomes the second piece; SAM2 refines its outline.
     _split = []
@@ -176,6 +189,7 @@ def _tile_pass(worker, img, types, boxes, temperature):
             print(f"[la-boxes:tiles] split {g['label']!r} {G} → {A} + {nb}")
             break
     boxes = boxes + _split
+    _giveup = sum(1 for i in _drop if id(boxes[i]) in _wide)
     if _drop:
         for i in sorted(_drop):
             print(f"[la-boxes:tiles] drop container {boxes[i]['label']!r} {boxes[i]['box_px']} "
@@ -268,7 +282,7 @@ def main():
     # "desk" + "lamp", and the bare "desk" then grounded onto the actual desk).
     # In the wall domain the same split turned "wall lamp" into a bare "wall"
     # query, LocateAnything grounded it on the literal wall, and verification
-    # passed it: h300_medium_office_01 shipped a wall-mounted GLB of a wall,
+    # passed it: a scene shipped a wall-mounted GLB of a wall,
     # box [0,0,1878,872] of an 1880x1057 image, while every real wall object
     # was reported absent.  A wall/ceiling/floor can never be a wall-MOUNTED
     # object, so never ask for one.
@@ -304,8 +318,8 @@ def main():
         # Grounding ONLY the analysis's exact phrases is brittle: a name the
         # model cannot localize verbatim yields <box>None</box> and the object
         # vanishes without a trace, while a multi-word name can be split and
-        # each word grounded separately.  office8 asked for "computer monitor"
-        # and "desk lamp" and got back 'desk' + 'lamp' — the monitor silently
+        # each word grounded separately.  Asking for "computer monitor"
+        # and "desk lamp" could get back 'desk' + 'lamp' — the monitor silently
         # lost, and the stray "desk" grounded onto the actual desk.
         #
         # Widen the vocabulary, but keep LA's EXPECTED INPUT SHAPE: a list of
@@ -368,7 +382,7 @@ def main():
     # ── Tile pass (furniture) ────────────────────────────────────────────
     # LA returns ONE box per queried type, and when it cannot single out a
     # small or frame-clipped piece it "gives up" with a box spanning the whole
-    # floor.  living_room_08: chair/stool/side table/cabinet/... all came back
+    # floor.  E.g. chair/stool/side table/cabinet/... all came back
     # as [0,549,1296,967]; dedup merged them, verify (rightly) rejected that
     # box, and the side table + both rattan pieces vanished.  The two nesting
     # coffee tables came back as ONE box.  Re-asking on overlapping left /
@@ -383,9 +397,9 @@ def main():
     if is_decor:
         # ── Reconcile labels against what was actually REQUESTED ──────────
         # A multi-word decoration name can come back split into its separate
-        # words, each grounded on its own.  office8 asked for
+        # words, each grounded on its own.  A request for
         #   ['books', 'computer monitor', 'desk lamp', 'throw pillow']
-        # and got back ['books', 'desk', 'lamp', 'throw_pillow']: "desk lamp"
+        # can come back as ['books', 'desk', 'lamp', 'throw_pillow']: "desk lamp"
         # was split, and the bare word "desk" was then grounded onto the
         # actual DESK — producing a "decoration" whose box equalled the desk's
         # own bbox, which downstream inpainted and meshed a second desk and
@@ -432,8 +446,8 @@ def main():
         for _b in boxes:
             _lab = (_b.get("label") or "").lower().strip()
             # Reject malformed labels before anything else.  LA's <ref> parsing
-            # occasionally emits token garbage ('<523>ush<587>' came back on
-            # living_room004); previously such labels were dropped simply for
+            # occasionally emits token garbage ('<523>ush<587>' came back
+            # once); previously such labels were dropped simply for
             # not being requested, but now that unmatched labels are KEPT as
             # discovered decorations, junk would reach meshing.
             if (not _lab or "<" in _lab or ">" in _lab
@@ -483,7 +497,7 @@ def main():
                 # decoration's bottom strip falls INSIDE the furniture bbox.
                 # An object standing at the BACK of a surface fails that under
                 # perspective: its base projects at or just above the surface's
-                # top edge.  office8's monitor sits against the wall at the back
+                # top edge.  A monitor against the wall at the back
                 # of the desk — desk bbox top y=1248, monitor bottom y≈1260 —
                 # scoring ov=0.11 and being dropped, even though it is plainly
                 # on the desk.  Accept when the decoration is horizontally well
@@ -506,7 +520,7 @@ def main():
                 continue
             # A decoration sits ON a piece of furniture — it can never BE that
             # piece.  When the detector grounds a stray word onto the support
-            # itself the two boxes come back near-identical (office8: the
+            # itself the two boxes come back near-identical (e.g. a
             # spurious "desk" box was [1470,1246,2520,1899] against the desk's
             # own [1470,1248,2520,1899]).  Left in, it gets inpainted and
             # meshed as a duplicate of the furniture and then placed on top of
@@ -514,9 +528,9 @@ def main():
             # Compare against EVERY furniture box, not just the assigned support.
             # Two distinct failures need this:
             #   * the detector grounds a stray word onto the support itself
-            #     (office8: a "desk" box identical to desk#3), and
+            #     (e.g. a "desk" box identical to desk#3), and
             #   * open-vocabulary detection re-finds a piece that is ALREADY
-            #     furniture and offers it as a decoration (office8: the floor
+            #     furniture and offers it as a decoration (e.g. a floor
             #     "plant", which is furniture#4, proposed as a decoration to sit
             #     on the office chair).  That one is invisible to a
             #     support-only check, because the duplicate's support is a
@@ -551,7 +565,7 @@ def main():
                          "furniture_index": best_f["furniture_index"],
                          "furniture_type": best_f["furniture_type"], "verdict": "OVERLAP"})
         # ── Budget ────────────────────────────────────────────────────────
-        # Widening the vocabulary makes the detector generous: 'elegant' asked
+        # Widening the vocabulary makes the detector generous: one scene asked
         # for 9 decorations and kept 24, the extras being generic terms
         # (bowl/cup/mug/candle/basket/bottle/box) all landing on the fireplace
         # mantel.  Some may be real — a styled mantel does hold a candle and a
@@ -614,7 +628,7 @@ def main():
     # a label can still come back naming a surface, or a box can swallow the
     # frame.  Nothing mounted on a wall covers most of the photo, so a box that
     # does is the wall (or the room), not an object on it.  This runs BEFORE
-    # the VLM verify because verify passed the wall box in office_01.
+    # the VLM verify because verify has passed such a wall box.
     _AREA_MAX = float(os.environ.get("SCENEWEAVE_WALL_BOX_AREA_MAX", "0.40"))
     if args.domain == "wall":
         _kept = []

@@ -17,12 +17,12 @@ Usage
 -----
     # as a module
     from floorplan.vggt_estimates.inference import run
-    run(["data/indoor_images/office5.jpg"], out_dir="outputs/vggt_office5")
+    run(["path/to/room.jpg"], out_dir="outputs/vggt_my_room")
 
     # CLI (run from the repo root)
     python -m floorplan.vggt_estimates.inference \\
-        --images data/indoor_images/office5.jpg \\
-        --out    outputs/vggt_office5
+        --images path/to/room.jpg \\
+        --out    outputs/vggt_my_room
 """
 from __future__ import annotations
 

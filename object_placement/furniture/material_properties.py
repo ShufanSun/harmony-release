@@ -21,7 +21,7 @@ transmissive, a metal lamp base reads glossy.
 
 Usage:
     python -m object_placement.furniture.material_properties \\
-        --output-dir outputs/_HARMONY300/complicated/living_room9
+        --output-dir outputs/my_room
 """
 from __future__ import annotations
 
@@ -34,6 +34,7 @@ from pathlib import Path
 
 from PIL import Image
 
+from object_placement.object_traits import any_trait, trait
 from object_placement.vlm_backend import vlm_post as _vlm_post
 
 
@@ -56,16 +57,15 @@ _CATEGORY_DEFAULTS: dict[str, dict] = {
 }
 _CATEGORIES = sorted(_CATEGORY_DEFAULTS)
 
-# Fall-back category by furniture type when the VLM category is missing/unknown.
-_TYPE_CATEGORY = {
-    "sofa": "fabric", "couch": "fabric", "sectional": "fabric", "loveseat": "fabric",
-    "armchair": "fabric", "chair": "fabric", "accent_chair": "fabric", "ottoman": "fabric",
-    "stool": "wood", "bench": "wood", "coffee_table": "wood", "side_table": "wood",
-    "end_table": "wood", "console": "wood", "desk": "wood", "cabinet": "wood",
-    "bookcase": "wood", "shelf": "wood", "dresser": "wood", "nightstand": "wood",
-    "bed": "fabric", "tv_stand": "wood", "plant": "ceramic", "leafy_plant": "ceramic",
-    "tree": "ceramic", "lamp": "metal", "floor_lamp": "metal",
-}
+# Fall-back category from the object's traits when the VLM category is missing/unknown.
+def _fallback_category(obj_type: str) -> str:
+    if any_trait(obj_type, "upholstered", "bed"):
+        return "fabric"
+    if trait(obj_type, "light_source"):
+        return "metal"
+    if any_trait(obj_type, "table", "storage_box", "seating"):
+        return "wood"
+    return "other"
 
 
 def _strip_thinking(text: str) -> str:
@@ -148,7 +148,7 @@ def estimate_material(image_path: str | Path, obj_type: str,
 
     cat = str(data.get("material_category", "")).strip().lower()
     if cat not in _CATEGORY_DEFAULTS:
-        cat = _TYPE_CATEGORY.get(obj_type, "other")
+        cat = _fallback_category(obj_type)
     d = _CATEGORY_DEFAULTS[cat]
 
     # Weight: trust the VLM if plausible, else density × real volume (m^3).
@@ -239,7 +239,20 @@ def run(output_dir: str | Path, verbose: bool = True,
         except Exception:
             pass
 
-    glbs = sorted(p for p in obj_dir.glob("*.glb") if "carpet" not in p.name.lower())
+    def _type_of(glbname: str) -> str:
+        mm = re.match(r"inpaint_\d+_(.+)\.glb", glbname)
+        return (mm.group(1) if mm else "").replace("-", "_")
+
+    # floor coverings are flat quads, not materialled meshes
+    glbs = sorted(p for p in obj_dir.glob("*.glb")
+                  if not trait(_type_of(p.name) or p.stem, "floor_covering"))
+    # SCENEWEAVE_ONLY_SEGMENTS (objects added to a finished scene): materials only
+    # for the named segments; the others keep their GLB factors and sidecar entries.
+    from object_placement import only_segments as _only
+    _sel = _only.selected("furniture")
+    if _sel is not None:
+        glbs = [p for p in glbs if _only.index_in_name(p.stem) in _sel]
+        print(f"[material] only segments {sorted(_sel)} ({len(glbs)} GLB(s))")
     materials: dict[str, dict] = {}
     print(f"[material] estimating materials for {len(glbs)} furniture object(s) …")
     for glb in glbs:
@@ -273,14 +286,12 @@ def run(output_dir: str | Path, verbose: bool = True,
     # same-type seating piece reads fabric, force the whole set to fabric (keep a
     # high matte roughness + soft elasticity) so a matching pair doesn't end up
     # split fabric/leather.
-    _SEATING = {"sofa", "couch", "sectional", "loveseat"}
-
-    def _type_of(glbname: str) -> str:
-        mm = re.match(r"inpaint_\d+_(.+)\.glb", glbname)
-        return (mm.group(1) if mm else "").replace("-", "_")
-
     fab = _CATEGORY_DEFAULTS["fabric"]
-    for _t in _SEATING:
+    # upholstered multi-seat pieces (sofa-like) of the same type
+    _seat_types = sorted({_type_of(k) for k in materials
+                          if trait(_type_of(k), "multi_seat")
+                          and trait(_type_of(k), "upholstered")})
+    for _t in _seat_types:
         grp = [(k, v) for k, v in materials.items() if _type_of(k) == _t]
         cats = {v["material_category"] for _, v in grp}
         if len(grp) >= 2 and "fabric" in cats and (cats - {"fabric"}):
@@ -297,6 +308,8 @@ def run(output_dir: str | Path, verbose: bool = True,
                 print(f"  [harmonize] {v['glb']}: {_t} → fabric (match seating set)")
 
     sidecar = fdir / "material_properties.json"
+    if _sel is not None:
+        materials = _only.merge_sidecar(sidecar, materials)
     sidecar.write_text(json.dumps(materials, indent=2))
     print(f"[material] wrote {sidecar.relative_to(out)} ({len(materials)} objects)")
 

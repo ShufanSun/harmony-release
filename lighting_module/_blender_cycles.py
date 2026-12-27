@@ -290,9 +290,17 @@ def main():
         roots = [o for o in news if o.parent is None]
         s = ob.get("scale", [1, 1, 1])
         pos = g2b(ob["position_m"])
-        for r in roots:
-            r.scale = (r.scale[0] * s[0], r.scale[1] * s[1], r.scale[2] * s[2])
-            r.location = r.location + pos
+        if ob.get("matrix_4x4") is not None:
+            # glTF-space affine M -> Blender: C M C^-1, applied on top of the
+            # importer's own Y-up -> Z-up root matrix.
+            C = Matrix(((1, 0, 0, 0), (0, 0, -1, 0), (0, 1, 0, 0), (0, 0, 0, 1)))
+            Mb = C @ Matrix(ob["matrix_4x4"]) @ C.inverted()
+            for r in roots:
+                r.matrix_world = Mb @ r.matrix_world
+        else:
+            for r in roots:
+                r.scale = (r.scale[0] * s[0], r.scale[1] * s[1], r.scale[2] * s[2])
+                r.location = r.location + pos
         # light the emissive fixture faces
         for o in news:
             for slot in getattr(o, "material_slots", []):

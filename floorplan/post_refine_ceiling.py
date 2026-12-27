@@ -417,7 +417,7 @@ def refine_ceiling_to_vggt_target(output_dir: str | Path, verbose: bool = True) 
                   f"[1.5, 4.5] — skipping (probably bad anchor)")
         return False
     # A ceiling at or below the camera is impossible for an indoor photo: the
-    # solve has locked onto the horizon (bathroom: 2.8 -> 1.60 m = camera height).
+    # solve has locked onto the horizon (e.g. 2.8 -> 1.60 m = camera height).
     if h_new < float(pos[1]) + 0.3:
         if verbose:
             print(f"[ceil_refine] computed ceiling_h={h_new:.3f}m is not above the "

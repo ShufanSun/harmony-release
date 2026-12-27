@@ -191,22 +191,34 @@ def _directional_wash(buf: np.ndarray, direction_world: np.ndarray,
     buf[...] = out.astype(np.uint8)
 
 
+def _base_image(out_dir: Path) -> Path | None:
+    """The composite render of the most complete scene built so far.
+
+    Each placement stage composites its objects onto the previous stage's
+    render, so the most recently written composite holds every object.  A fixed
+    preference order that stopped at the decorations render dropped the ceiling
+    stage (which runs after decorations): the preview showed no ceiling
+    fixture at all, and the VLM judged the lighting against a scene missing its
+    main light source.  Ties (same mtime) keep the listed order.
+    """
+    cands = [out_dir / "ceiling" / "render_ceiling_placed.png",
+             out_dir / "decorations" / "placements" / "render_decorations_placed.png",
+             out_dir / "decorations" / "placements" / "render_final_refine.png",
+             out_dir / "furniture" / "render_furniture_placed.png",
+             out_dir / "render_final.png"]
+    found = [(c.stat().st_mtime, -i, c) for i, c in enumerate(cands) if c.exists()]
+    return max(found)[2] if found else None
+
+
 def render(output_dir: str | Path, lights: dict, sources: list[dict],
            dst: Path, base_image: Path | None = None) -> Path | None:
     """Composite a lit preview from `lights` + `sources` and save to `dst`.
 
-    `base_image` defaults to decorations/placements/render_decorations_placed.png
-    (the final composite), falling back to the furniture render if absent.
+    `base_image` defaults to the newest stage composite (see _base_image).
     """
     out_dir = Path(output_dir)
     if base_image is None:
-        for cand in (out_dir / "decorations" / "placements" / "render_decorations_placed.png",
-                     out_dir / "decorations" / "placements" / "render_final_refine.png",
-                     out_dir / "furniture" / "render_furniture_placed.png",
-                     out_dir / "render_final.png"):
-            if cand.exists():
-                base_image = cand
-                break
+        base_image = _base_image(out_dir)
     if base_image is None or not Path(base_image).exists():
         print("[lighting/render] no base render found — cannot preview")
         return None

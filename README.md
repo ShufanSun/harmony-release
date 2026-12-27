@@ -163,9 +163,15 @@ plane meshes via `object_placement/wall_mounted/generate_window_plane.py`.
 
 ```bash
 conda activate hunyuan3d
-cd Hunyuan3D-2
-python api_server.py --host 0.0.0.0 --port 8081 --enable_tex
+# full Hunyuan3D-2 shape model (default; finer shapes)
+python scripts/hunyuan_server.py --host 0.0.0.0 --port 8081 --enable_tex
+# or the small, much faster turbo model (then also: export SCENEWEAVE_HUNYUAN_STEPS=5)
+python scripts/hunyuan_server.py --port 8081 --enable_tex \
+    --model_path tencent/Hunyuan3D-2mini --subfolder hunyuan3d-dit-v2-mini-turbo
 ```
+
+`scripts/hunyuan_server.py` serves the same API as Hunyuan3D-2's own
+`api_server.py` (which always loads the turbo model) but lets you choose the model.
 
 Needed only for the four object-generation stages; you can skip those while
 iterating (see `--skip` below) and the rest of the pipeline still runs.
@@ -186,6 +192,8 @@ Copy `.env.example` for the complete list.
 | `SCENEWEAVE_GEMINI_MODEL` | `gemini-2.5-flash-image` | Gemini image-edit model id |
 | `SCENEWEAVE_QWEN_IMG_EDIT_URL` | `http://localhost:8000/generate` | Local image-edit endpoint |
 | `HUNYUAN_SERVER` | `http://localhost:8081` | Hunyuan3D server address |
+| `SCENEWEAVE_HUNYUAN_STEPS` | `30` | Shape-diffusion steps per mesh (full model: 30; turbo model: 5; `0` = server default) |
+| `SCENEWEAVE_HUNYUAN_OCTREE` | `256` | Marching-cubes grid resolution (higher = finer surfaces, more GPU memory) |
 
 > Run each local server in its own terminal / tmux pane. `main.py` runs in the
 > **`scenegen`** env and reaches the servers over HTTP on localhost.
@@ -239,6 +247,13 @@ a traceback and the pipeline continues to the next one.
 
 ---
 
+### Checking an install
+
+```bash
+python -m unittest discover -s tests -v          # no GPU, servers or API keys needed
+bash scripts/smoke_run.sh path/to/room.jpg         # room stages end to end (servers running)
+```
+
 ## How the pipeline runs
 
 `main.py` runs these stages in order. Each stage reads the previous stages'
@@ -260,6 +275,7 @@ from any stage (see *Resuming* below).
 | 26–30 | `segment_ceiling_objects` … `ceiling_placement` | Ceiling fixtures | `ceiling/` |
 | 31 | `lighting` | VLM light estimate, then the final Cycles render is matched to the photo (exposure, white balance, per-light balance) | `lightings/lights.json`, `lightings/render_blender.png` |
 | 32 | `assemble_scene` | Shell + every object → one GLB | `scene_full.glb` |
+| 33 | `check_missing` | VLM compares the final render with the photo; each absent object is built through its own domain's stages and the dependent stages re-run (one round, then a report-only re-check) | `missing_report.json`, `_missing_recovery/summary.json` |
 
 A stage that raises is logged and the pipeline continues; a stage whose input
 file is missing is skipped with the reason (`stage_outcomes.json`).
@@ -298,6 +314,9 @@ All are optional; the defaults are what the paper's runs use.
 | `SCENEWEAVE_UNIFIED_SEG` | `1` | `0` → per-stage segmentation instead of one scene pass |
 | `SCENEWEAVE_ROOM_SCALE` | `1` | `0` → skip the metric room-scale stage |
 | `SCENEWEAVE_SCALE_DEADBAND` | `1.08` | Scale corrections smaller than this factor are ignored |
+| `SCENEWEAVE_SCALE_MASK_COVER` | `0.8` | An object whose mask spans less of its box height than this is measured from its box edge |
+| `SCENEWEAVE_SCALE_FLOOR_PCT` | `10` | Percentile of the floor points used as the floor level when measuring object heights |
+| `SCENEWEAVE_FAILED_EDIT` | `cutout` | When no image edit passes the quality check: `cutout` meshes the clean photo cut-out; `best` uses the best rejected edit |
 | `SCENEWEAVE_CAMERA_VLM_CHECK` | `1` | `0` → skip the wall-label camera check |
 | `SCENEWEAVE_VGGT_RECT_YAW` | `1` | `0` → don't snap box-like furniture to its VGGT top-surface yaw |
 | `SCENEWEAVE_CANON_FLAT` | `1` | `0` → don't square flat wall meshes / check their front side |
@@ -308,6 +327,29 @@ All are optional; the defaults are what the paper's runs use.
 | `SCENEWEAVE_HDRI` | `courtyard.exr` | Outdoor HDRI (absolute path, or a Blender bundled studio light) |
 | `SCENEWEAVE_LA_MAX_SIDE` | `1536` | Detector input size (lower it on a busy GPU) |
 | `SCENEWEAVE_MISSING_HINTS` | — | Path to a `missing_report.json`; segmentation re-asks each missing item |
+| `SCENEWEAVE_CHECK_MISSING` | `recover` | Final completeness check. `recover`: objects absent from the render are added — furniture / wall / ceiling items are cut out of the photo with SAM2 from the VLM's box, appended to that domain's `segment_results.json` with a new index (existing segments are never renumbered) and run through that domain's stages for the new segments only (furniture: placed with the existing pieces kept fixed; floor coverings become flat rugs; wall placement re-places all wall objects); decorations go through the missing-item placer and are merged into `decoration_placements.json`. Then decorations are re-placed (new furniture/wall objects) or re-baked, and ceiling composite, lighting and `assemble_scene` re-run; the check then runs once more, report-only. A failed round restores the scene as it was. `report`: only write `missing_report.json`. `off`: skip |
+| `SCENEWEAVE_MISSING_MIN_CONF` | `0.6` | Minimum VLM confidence for an absent object to be recovered (lower ones are only reported); an item whose box matches an existing segment (IoU ≥ 0.5) is reported as a placement problem, not added again |
+| `SCENEWEAVE_ONLY_SEGMENTS` | — | Set by the recovery, e.g. `furniture:9;wall:3`: the inpaint / generation / materials stages of the named domains process only those segment indices |
+| `SCENEWEAVE_CEILING_GUARD` | `1` | After room scale, raise a ceiling that sits below what the photo shows; `report` only reports, `0` skips |
+| `SCENEWEAVE_SCALE_FLOOR_REF` | `1` | `0` → measure object heights from the room box's floor instead of VGGT's own floor |
+| `SCENEWEAVE_EMPTY_PROMPT` | `short` | Empty-room removal prompt for the first image-edit pass; `long` → the long object-list prompt |
+| `SCENEWEAVE_BRIGHTNESS_CHECK` | `luma` | Render-vs-photo brightness from mean luminance; `vlm` → ask the VLM instead |
+| `SCENEWEAVE_CAMCHECK_MAX_PX` | `768` | Long-side cap for images sent to the camera check (`0` = send unchanged) |
+| `SCENEWEAVE_VERIFY_CROP` | `1` | `0` → segmentation verify sends only the boxed photo, no close-up crop |
+| `SCENEWEAVE_TRAITS_FILE` | — | Fixed object-trait answers (JSON) instead of asking the VLM; for tests and offline replays |
+| `SCENEWEAVE_AXIS_CAP` | `1` | `0` → don't shrink a furniture mesh axis that is far past its type's typical size |
+| `SCENEWEAVE_AXIS_CAP_FACTOR` | `1.8` | How far past typical size an axis must be before it is capped |
+| `SCENEWEAVE_FINAL_REVIEW` | `1` | `0` → skip the VLM's review of the finished furniture layout |
+| `SCENEWEAVE_FINAL_FACING` | `1` | `0` → skip the final facing check of every floor piece |
+| `SCENEWEAVE_CEIL_BOXFIT` | `1` | `0` → don't fit ceiling fixtures to their photo box |
+| `SCENEWEAVE_MISSING_REPLACE` | `1` | `0` → the completeness check only adds missing objects, never re-places a misplaced one |
+| `SCENEWEAVE_VLM_SIZE_LOCK` | `1` | A furniture size the VLM's size check converged on is kept: mask fitting may only change it within the band below |
+| `SCENEWEAVE_VLM_SIZE_BAND` | `0.15` | How far (fraction) mask fitting may move a converged VLM size |
+| `SCENEWEAVE_VLM_SCALE_DOMINANT` | `1` | Scale a mesh to the VLM size by its largest dimension (width/depth paired long-with-long); `0` → the old mean of axis ratios |
+| `SCENEWEAVE_WALL_PLANE_ALL` | `1` | Every wall-bound piece takes its along-wall position from its box-centre ray on the wall line (`0` → only flush pieces) |
+| `SCENEWEAVE_KEEP_FINE_YAW` | `1` | The final wall snap keeps a photo-matched fine turn (up to 45°) instead of rounding it away |
+| `SCENEWEAVE_BOTTOM_CLIP_DEPTH` | `1` | A piece whose box is cut by the bottom image edge is not placed at the (farthest) floor point under that edge |
+| `SCENEWEAVE_KEEP_FIXED_CONTEXT` | `1` | A targeted furniture re-run (missing-object recovery) places new pieces among the existing ones, kept fixed |
 | `SCENEWEAVE_DIRECT_CROP` | `0` | Testing only: `all` builds objects straight from their segmentation crop, no inpainting |
 | `SCENEWEAVE_PROXY_MESH` | `0` | Testing only: `1` uses coarse stand-in meshes instead of Hunyuan3D |
 
@@ -344,21 +386,26 @@ harmony-release/
 │   ├── wall_line/                  wall mesh, camera placement, rasteriser
 │   ├── openings/                   door & window detection
 │   ├── geometry_refine.py          depth-guided wall-extent refinement
+│   ├── ceiling_guard.py            raise a ceiling below what the photo shows
 │   ├── gen_empty_room_ref.py       furniture removal → empty_room_ref.png
 │   └── texture_from_reference.py   backproject real textures onto the shell
 ├── object_placement/
 │   ├── segmentation_la_sam2.py     LocateAnything→SAM2 driver (all 3 domains)
 │   ├── vlm_backend.py              qwen / gpt55 VLM router
+│   ├── object_traits.py            VLM-decided object traits (support, wall-mounted, textile …)
+│   ├── data/                       offline trait answers (object_traits_reference.json)
+│   ├── prompt_text.py              shared prompt/log text helpers
 │   ├── wall_mounted/               windows, doors, art, mirrors, sconces
 │   ├── furniture/                  sofas, beds, tables, chairs, rugs
 │   ├── decorations/                pillows, books, plants, vases
 │   ├── ceiling/                    pendants, chandeliers, fans
-│   ├── missing_items/              GroundingDINO pass for unplaced items
+│   ├── missing_items/              final completeness check: add missing / re-place misplaced objects
 │   └── assemble_scene_glb.py       merge shell + all objects → scene_full.glb
 ├── lighting_module/               — VLM light estimation, pyrender & Cycles renders
 ├── Qwen/                          — image-edit server + backend adapter
 ├── evaluation/                    — CLIP / photometric / GPT-judge harness
-├── scripts/                       — batch runner + standalone debug runners
+├── scripts/                       — Hunyuan3D server launcher, smoke run, batch runner, debug runners
+├── tests/                         — offline unit tests (no GPU or API needed)
 ├── data/                          — input photos (see PLACE_DATA_HERE.md)
 ├── outputs/                       — per-run output directories
 ├── environment_yml/               — conda environment specs

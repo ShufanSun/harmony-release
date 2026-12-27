@@ -14,7 +14,7 @@ correct shading (matte fabric curtains, glossy metal sconces, glass windows).
 
 Usage:
     python -m object_placement.wall_mounted.material_properties \\
-        --output-dir outputs/_HARMONY300/complicated/living_room9
+        --output-dir outputs/my_room
 """
 from __future__ import annotations
 
@@ -28,6 +28,7 @@ from pathlib import Path
 from PIL import Image
 
 from object_placement.vlm_backend import vlm_post as _vlm_post
+from object_placement.object_traits import trait
 
 
 # ── Per-category PBR defaults (used to sanity-clamp / fill VLM gaps) ───────────
@@ -58,6 +59,17 @@ def _encode_png_b64(path: Path) -> str:
     buf = io.BytesIO()
     img.save(buf, format="PNG")
     return base64.b64encode(buf.getvalue()).decode("utf-8")
+
+
+def _fallback_category(obj_type: str) -> str:
+    """Material category guessed from what kind of object it is."""
+    for name, cat in (("window_covering", "fabric"), ("soft_textile", "fabric"),
+                      ("framed_art", "painted"), ("light_source", "metal"),
+                      ("screen", "plastic"), ("wall_opening", "wood"),   # frame; glass is separate
+                      ("storage_box", "wood"), ("holds_items", "wood")):
+        if trait(obj_type, name):
+            return cat
+    return "other"
 
 
 def _clamp(v, lo, hi, default):
@@ -116,10 +128,7 @@ def estimate_material(image_path: str | Path, obj_type: str,
 
     if cat not in _CATEGORY_DEFAULTS:
         # fall back by object type when the category is missing/unknown
-        cat = {"window": "glass", "door": "wood", "curtain": "fabric",
-               "art": "painted", "painting": "painted", "frame": "wood",
-               "light": "metal", "mirror": "glass", "shelf": "wood",
-               "tv": "plastic", "clock": "plastic"}.get(obj_type, "other")
+        cat = _fallback_category(obj_type)
     dflt = _CATEGORY_DEFAULTS[cat]
     return {
         "material_category": cat,
@@ -170,6 +179,12 @@ def run(output_dir: str | Path, verbose: bool = True) -> dict:
     if not results_p.exists():
         raise FileNotFoundError(f"segment_results.json not found: {results_p}")
     segs = json.loads(results_p.read_text()).get("segments", [])
+    # SCENEWEAVE_ONLY_SEGMENTS: materials only for the named segments.
+    from object_placement import only_segments as _only
+    _sel = _only.selected("wall")
+    if _sel is not None:
+        segs = [s for s in segs if _only.keep("wall", s.get("index"))]
+        print(f"[material] only segments {sorted(_sel)} ({len(segs)} segment(s))")
 
     inpaint_dir = wm / "inpainted"
     obj_dir = wm / "objects"
@@ -195,6 +210,8 @@ def run(output_dir: str | Path, verbose: bool = True) -> dict:
                   f"ior={props['ior']:.2f}  → {'GLB updated' if applied else 'GLB missing'}")
 
     sidecar = wm / "material_properties.json"
+    if _sel is not None:
+        materials = _only.merge_sidecar(sidecar, materials)
     sidecar.write_text(json.dumps(materials, indent=2))
     print(f"[material] wrote {sidecar.relative_to(out)} ({len(materials)} objects)")
     return materials

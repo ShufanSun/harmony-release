@@ -25,6 +25,7 @@ from __future__ import annotations
 import math
 
 import base64
+import hashlib
 import json
 import os
 import re
@@ -132,6 +133,25 @@ def _b64(p: Path) -> str:
     return base64.b64encode(p.read_bytes()).decode("ascii")
 
 
+def _b64_small(p: Path) -> str:
+    """The photo / overlay, long side capped at SCENEWEAVE_CAMCHECK_MAX_PX (default 768).
+
+    The check only reads which coloured label sits on which part of the photo and
+    whether the white edge lines follow its corners, and its answer carries no pixel
+    coordinates that are used, so full resolution (1296x968 and up, ~1.6k image tokens
+    each, 4-5 images a round) buys nothing.  0 sends the files unchanged."""
+    import io, os
+    cap = int(os.environ.get("SCENEWEAVE_CAMCHECK_MAX_PX", "768") or 0)
+    im = Image.open(p)
+    if cap <= 0 or max(im.size) <= cap:
+        return _b64(p)
+    im = im.convert("RGB")
+    s = cap / max(im.size)
+    im = im.resize((round(im.width * s), round(im.height * s)), Image.LANCZOS)
+    buf = io.BytesIO(); im.save(buf, format="PNG")
+    return base64.b64encode(buf.getvalue()).decode("ascii")
+
+
 def _wall_descriptions(cam: dict) -> str:
     lines = []
     for o, w in (cam.get("wall_context") or {}).items():
@@ -174,7 +194,7 @@ what the photo shows under each one, using one of: "left wall", "back wall", "ri
 def _ask(photo: Path, overlays: list[Path], walls: str) -> dict | None:
     from object_placement.vlm_backend import vlm_post
     letters = [chr(ord("A") + i) for i in range(len(overlays))]
-    content = [{"type": "image_url", "image_url": {"url": f"data:image/png;base64,{_b64(p)}"}}
+    content = [{"type": "image_url", "image_url": {"url": f"data:image/png;base64,{_b64_small(p)}"}}
                for p in [photo] + list(overlays)]
     text = _PROMPT.format(
         img_list=", ".join(str(i + 2) for i in range(len(overlays))),
@@ -233,7 +253,7 @@ def _blend(a: dict, b: dict, t: float, mesh: Path) -> dict:
     """A camera + room between candidates a (t=0) and b (t=1).
 
     Used when the VLM says the best camera's side floor lines are off and a rival errs
-    the other way (the bathroom: Stage 1's 3.2 m room at 70° had 'too-shallow side
+    the other way (e.g. Stage 1's 3.2 m room at 70° had 'too-shallow side
     floor lines', the box fit's 1.76 m room at 44° 'cuts through the vanity and the
     bathtub, too narrow').  The true room is in between, and neither camera nor any
     single-complaint fix of either reaches it.  Everything is interpolated together:
@@ -284,9 +304,17 @@ def _variants(tag: str, cam: dict, wrong: dict, out: Path, cam1: dict) -> list[t
         if wrong.get("ceiling") and wrong["ceiling"] not in ("ceiling",):
             lo, hi = B._mesh_bounds(out / "walls.obj")
             W, H = int(cam.get("width_px", 1024)), int(cam.get("height_px", 1024))
-            hc = B.ceiling_out_of_view_height(cam, lo, hi, float(hi[0] - lo[0]), W, H)
-            if hc > (cam.get("_room_height_m") or float(hi[1] - lo[1])) + 0.05:
-                c2 = json.loads(json.dumps(cam)); c2["_room_height_m"] = round(hc, 3)
+            # a blended camera renders with _blend's room width and height (_mesh_for,
+            # _dims and the final apply read _blend first), so its raised ceiling must go
+            # there: setting only _room_height_m rendered exactly like the camera it came
+            # from (every *_ceilup of a blend was pixel-identical)
+            w_now, h_now = _dims(cam, lo, hi)
+            hc = B.ceiling_out_of_view_height(cam, lo, hi, w_now, W, H)
+            if hc > h_now + 0.05:
+                c2 = json.loads(json.dumps(cam))
+                if c2.get("_blend"):
+                    c2["_blend"]["room_height_m"] = round(hc, 3)
+                c2["_room_height_m"] = round(hc, 3)
                 res.append((tag + "_ceilup", c2))
         return res
     mode = bfm.get("fov_mode", "auto")
@@ -403,9 +431,35 @@ def check_camera(out: str | Path, image_path: str | Path) -> str:
         seen = [c for _, c in cands]
         rounds, best, rnd, queue = [], None, 0, []
         judged = {}          # tag -> (camera, complaints) for every camera the VLM has seen
+        shown = {}           # overlay pixel hash -> tag: what the VLM has already been shown
         while True:
             rnd += 1
             ovs = _render_overlays(cands, out, chk, photo, tex, mesh, rnd)
+            # A variant can render exactly like a camera already judged (e.g. the ceiling
+            # raised when no ceiling is in view): asking about the same picture again
+            # costs a full call and tells nothing new (two rounds could be the
+            # same request).  Drop such candidates; the incumbent (A) always stays.
+            hs = [hashlib.md5(Image.open(o).convert("RGB").tobytes()).hexdigest() for o in ovs]
+            keep = [0]
+            for i in range(1, len(cands)):
+                twin = shown.get(hs[i]) or next((cands[j][0] for j in keep if hs[j] == hs[i]), None)
+                if twin:
+                    print(f"[cam_check] round {rnd} {cands[i][0]}: renders the same as {twin} — not re-asked")
+                else:
+                    keep.append(i)
+            if len(keep) < len(cands):
+                cands, ovs, hs = [cands[i] for i in keep], [ovs[i] for i in keep], [hs[i] for i in keep]
+            if len(cands) == 1:
+                if best is None:
+                    best = cands[0]
+                if queue:
+                    cands, queue = [cands[0]] + queue[:3], queue[3:]
+                    rnd -= 1
+                    continue
+                print(f"[cam_check] no new camera renders differently — keeping {best[0]}")
+                break
+            for h, (t, _) in zip(hs, cands):
+                shown.setdefault(h, t)
             ans = _ask(Path(image_path), ovs, walls)
             letters = [chr(ord("A") + i) for i in range(len(cands))]
             scores = {}

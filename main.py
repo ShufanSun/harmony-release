@@ -28,7 +28,7 @@ Runs the full chain from a reference photo to a rendered 3D room:
   Step 17 — lighting               VLM lighting estimate → lightings/
 
 CLI:
-    python main.py --image data/indoor_images/office8.avif
+    python main.py --image path/to/room.jpg
     python main.py --image <path> --output outputs/<dir>
     python main.py --image <path> --rerun-dir outputs/<dir>
     python main.py --image <path> --stages floorplan furniture_placement
@@ -39,6 +39,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import sys
 import shutil
 import traceback
 from datetime import datetime
@@ -54,6 +55,7 @@ ALL_STAGES: list[str] = [
     "geometry_refine",
     "segment_scene",
     "room_scale",
+    "ceiling_guard",
     "gen_empty_room",
     "texture_from_reference",
     "outdoor_backdrop",
@@ -93,9 +95,9 @@ ALL_STAGES: list[str] = [
     # This one is the backstop for everything that survived all of them, and
     # it looks at ANY type — furniture, wall-mounted and decoration alike.
     # Without it the pipeline has no step that compares the finished scene
-    # against the photograph and asks what is simply absent: elegant shipped
-    # without the foreground table that carried the room's main lamp, and
-    # pexels_2343465 without the pedestal table between its two armchairs.
+    # against the photograph and asks what is simply absent: a scene could ship
+    # without the foreground table that carried the room's main lamp, or
+    # without the pedestal table between its two armchairs.
     "check_missing",
 ]
 
@@ -196,9 +198,9 @@ def _banner(name: str) -> None:
 # Outcome of every stage this run: name → "ok" | "failed" | "skipped:<why>".
 # Previously _run_stage returned True/False and all 29 call sites DISCARDED it,
 # so a failed stage printed a traceback and the pipeline carried on regardless
-# — then printed "PIPELINE COMPLETE" at the end either way.  Four of the five
-# July scenes finished with failed stages and every one of them reported
-# success; living_room004 lost its whole decoration chain (segment → inpaint →
+# — then printed "PIPELINE COMPLETE" at the end either way.  Scenes could
+# finish with failed stages and still report success; one lost its whole
+# decoration chain (segment → inpaint →
 # object_gen → place → materials, five consecutive failures, each caused by the
 # one before) and still reported complete.  Record what actually happened.
 stage_outcomes: "dict[str, str]" = {}
@@ -206,7 +208,7 @@ stage_outcomes: "dict[str, str]" = {}
 # What each stage needs before it can do anything.  Paths are relative to
 # output_dir; a stage whose input is missing is SKIPPED with the reason instead
 # of being run so it can fail on the same missing file — that is what turned
-# one real failure in living_room004 into a five-failure cascade.
+# one real failure into a five-failure cascade.
 STAGE_REQUIRES: "dict[str, list[str]]" = {
     "inpaint_wall_objects":        ["wall_mounted/segment_results.json"],
     "rectify_windows":             ["wall_mounted/segment_results.json"],
@@ -279,6 +281,29 @@ def _run_stage(name: str, fn) -> bool:
         traceback.print_exc()
         stage_outcomes[name] = f"failed:{type(exc).__name__}: {exc}"
         return False
+    finally:
+        _release_gpu(name)
+
+
+def _release_gpu(stage: str) -> None:
+    """Hand cached GPU memory back after every stage.  Models loaded inside this
+    process (VGGT, the wall/ceiling detectors, ...) otherwise keep their memory for the
+    whole run, and several runs on one GPU starve the segmentation model (OOM, and the
+    run continues with no objects).  What is still held is logged per stage."""
+    if "torch" not in sys.modules:
+        return
+    try:
+        import gc
+        import torch
+        if not torch.cuda.is_available():
+            return
+        gc.collect()
+        torch.cuda.empty_cache()
+        held = torch.cuda.memory_reserved() / 2**30
+        if held > 0.5:
+            print(f"[gpu-mem] after {stage}: {held:.1f} GB still reserved by this process")
+    except Exception:
+        pass
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -290,7 +315,11 @@ def _run_stage(name: str, fn) -> bool:
 
 def _inpaint_needed(domain: str, run_inpaint):
     """Inpaint only the segments whose crop is not good enough as it is."""
-    from object_placement import direct_crop
+    from object_placement import direct_crop, only_segments
+    only = only_segments.selected(domain)
+    if only is not None:
+        # objects added to a finished scene (check_missing): only those
+        return run_inpaint(output_dir=output_dir, indices=sorted(only))
     need = direct_crop.prepare(output_dir, domain)
     if need is None:
         return run_inpaint(output_dir=output_dir)
@@ -300,7 +329,9 @@ def _inpaint_needed(domain: str, run_inpaint):
 
 
 def _verify_crops(domain: str, run_inpaint, regenerate) -> None:
-    from object_placement import direct_crop
+    from object_placement import direct_crop, only_segments
+    if only_segments.selected(domain) is not None:
+        return          # check_missing additions: the whole-domain sheet is not redone
     direct_crop.verify(output_dir, domain,
                        lambda idxs: run_inpaint(output_dir=output_dir, indices=idxs),
                        regenerate)
@@ -366,7 +397,7 @@ def _stage_segment_scene() -> None:
 _run_stage("segment_scene", _stage_segment_scene)
 
 
-# Metric room scale (3D-FRONT test 12-18: the room's shape is right but its scale was
+# Metric room scale (3D-FRONT test: the room's shape is right but its scale was
 # off 0.56-1.73x and 3/8 cameras sat outside the box).  Fuses the VLM's real heights of
 # floor-standing furniture with the camera height, scales room + camera, and keeps the
 # camera inside the room.  Runs once per room, before the empty-room render and the
@@ -396,6 +427,17 @@ def _stage_room_scale() -> None:
 
 
 _run_stage("room_scale", _stage_room_scale)
+
+
+# A ceiling below what the photo shows (measured wall above it, or a ceiling the
+# photo does not show sitting inside the frame) is raised here, before any object
+# is placed under it, and the one height is written to every file that carries it.
+def _stage_ceiling_guard() -> None:
+    from floorplan.ceiling_guard import run as _cg
+    results["ceiling_guard"] = _cg(output_dir)
+
+
+_run_stage("ceiling_guard", _stage_ceiling_guard)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -475,7 +517,7 @@ def _recover_missed(domain: str) -> None:
     window recovered here becomes a light source for the lighting stage; the
     same window recovered by a global pass at the end arrives after lighting
     has already run with no sources and shipped a black render — which is
-    exactly what happened to living_room8 and pexels_12881062.
+    which is a real failure this avoids.
 
     Off by default: set SCENEWEAVE_RECOVER_MISSED=1 (or =wall,furniture) to
     enable.  Never fatal — a failed recovery leaves the stage's own result.
@@ -614,8 +656,11 @@ _run_stage("furniture_placement_analysis", _stage_furniture_placement_analysis)
 
 def _stage_furniture_object_generation() -> None:
     from object_placement.furniture.object_generation import run as run_object_gen
+    from object_placement.only_segments import selected as _only_sel
+    _only = _only_sel("furniture")     # None unless check_missing added objects
     results["furniture_objects_dir"] = str(
-        run_object_gen(furniture_dir=output_dir / "furniture")
+        run_object_gen(furniture_dir=output_dir / "furniture",
+                       indices=sorted(_only) if _only is not None else None)
     )
     from object_placement.furniture.inpaint_furniture import run as run_inpaint
     _verify_crops("furniture", run_inpaint, lambda segs: run_object_gen(
@@ -843,30 +888,11 @@ _run_stage("assemble_scene", _stage_assemble_scene)
 # Final — whole-scene completeness audit (all object types)
 # ─────────────────────────────────────────────────────────────────────────────
 
-def _stage_check_missing() -> None:
-    """Compare the finished scene against the reference and recover anything
-    still absent, of any type.
-
-    Report-only by default (SCENEWEAVE_CHECK_MISSING=report): it lists what is
-    missing and writes missing_report.json, without generating meshes.  Set
-    SCENEWEAVE_CHECK_MISSING=recover to go on and segment/generate/place them,
-    which needs the Hunyuan server.
-    """
-    mode = os.environ.get("SCENEWEAVE_CHECK_MISSING", "report").lower()
-    if mode in ("0", "off", "skip"):
-        print("[check_missing] disabled (SCENEWEAVE_CHECK_MISSING=off)")
-        return
+def _check_missing_once(ref, label: str = ""):
+    """One VLM comparison of the photo with the newest scene render; writes
+    missing_report.json and returns the list of absent objects (None: no render)."""
     from object_placement.missing_items import place_missing_items as _pmi
     from PIL import Image as _Im
-
-    # Use the module's own resolver so this agrees with what the recovery path
-    # would load — falling back to --image would diverge on a --rerun-dir.
-    try:
-        ref = _pmi._resolve_ref_photo(output_dir, _pmi._load_camera(output_dir))
-    except Exception as _re:
-        print(f"[check_missing] could not resolve reference ({_re}) — "
-              f"using {ref_image}")
-        ref = Path(ref_image)
     render = None
     for cand in ("lightings/render_blender.png",
                  "decorations/placements/render_decorations_placed.png",
@@ -876,27 +902,80 @@ def _stage_check_missing() -> None:
             break
     if render is None:
         print("[check_missing] no scene render to compare against — skipping")
-        return
-    print(f"[check_missing] comparing {Path(ref).name} against {render.name}")
+        return None
+    print(f"[check_missing] {label}comparing {Path(ref).name} against {render.name}")
     found = _pmi._vlm_detect_missing(_Im.open(ref).convert("RGB"),
                                      _Im.open(render).convert("RGB"),
                                      _pmi._placed_categories(output_dir))
     report = {"render": str(render), "missing": found}
-    (output_dir / "missing_report.json").write_text(
-        __import__("json").dumps(report, indent=2))
+    (output_dir / "missing_report.json").write_text(json.dumps(report, indent=2))
+    results["missing_report"] = str(output_dir / "missing_report.json")
     if not found:
         print("[check_missing] nothing missing — scene matches the reference")
-        return
+        return found
     print(f"[check_missing] ⚠ {len(found)} object(s) in the photo are absent "
           f"from the scene:")
     for m in found:
         print(f"    {m['type']:<18} ({m.get('domain')}) "
               f"box={m.get('box_px')} conf={m.get('confidence', 0):.2f} "
               f"— {m.get('description', '')[:70]}")
-    results["missing_report"] = str(output_dir / "missing_report.json")
-    if mode == "recover":
-        print("[check_missing] recovering …")
-        _pmi.run(output_dir=output_dir, missing_types=None)
+    return found
+
+
+def _stage_check_missing() -> None:
+    """Compare the finished scene against the reference and add anything still
+    absent, of any type.
+
+    SCENEWEAVE_CHECK_MISSING=recover (default): every absent object with
+    confidence >= SCENEWEAVE_MISSING_MIN_CONF (0.6) is built through its own
+    domain's stages and the stages that depend on it are re-run
+    (object_placement/missing_items/recover_missing.py), then the check runs
+    once more, report-only (no second round).  =report only lists what is
+    missing (missing_report.json); =off skips the stage.  Recovery needs SAM2,
+    the image-edit and Hunyuan servers and the VLM; it is never fatal — a
+    failed round restores the scene as it was.
+    """
+    mode = os.environ.get("SCENEWEAVE_CHECK_MISSING", "recover").lower()
+    if mode in ("0", "off", "skip"):
+        print("[check_missing] disabled (SCENEWEAVE_CHECK_MISSING=off)")
+        return
+    from object_placement.missing_items import place_missing_items as _pmi
+
+    # Use the module's own resolver so this agrees with what the recovery path
+    # would load — falling back to --image would diverge on a --rerun-dir.
+    try:
+        ref = _pmi._resolve_ref_photo(output_dir, _pmi._load_camera(output_dir))
+        if ref is None:
+            raise FileNotFoundError("no reference photo found")
+    except Exception as _re:
+        print(f"[check_missing] could not resolve reference ({_re}) — "
+              f"using {ref_image}")
+        ref = Path(ref_image)
+    found = _check_missing_once(ref)
+    if not found or mode != "recover":
+        return
+    print("[check_missing] recovering …")
+    summary = {}
+    try:
+        from object_placement.missing_items import recover_missing as _rm
+        _fns = {n: globals()[f"_stage_{n}"] for n in ALL_STAGES
+                if n != "check_missing" and f"_stage_{n}" in globals()}
+        summary = _rm.recover(output_dir, ref, found, _fns, use_vlm=not no_vlm,
+                              base_render=base_render, requires=STAGE_REQUIRES)
+    except Exception as _e:              # never fatal: the scene stays as it was
+        traceback.print_exc()
+        print(f"[check_missing] recovery failed: {_e}")
+    results["missing_recovery"] = (
+        f"{len(summary.get('recovered', []))} added, "
+        f"{len(summary.get('re_placed', []))} re-placed, "
+        f"{len(summary.get('skipped', []))} skipped, {len(summary.get('failed', []))} failed"
+        + (" (rolled back)" if summary.get("rolled_back") else ""))
+    print(f"[check_missing] recovery: {results['missing_recovery']}")
+    if (summary.get("recovered") or summary.get("re_placed")) and not summary.get("rolled_back"):
+        # one recovery round only: the second check reports, it does not recover
+        shutil.copy2(output_dir / "missing_report.json",
+                     output_dir / "missing_report_before_recovery.json")
+        _check_missing_once(ref, label="after recovery: ")
 
 
 _run_stage("check_missing", _stage_check_missing)

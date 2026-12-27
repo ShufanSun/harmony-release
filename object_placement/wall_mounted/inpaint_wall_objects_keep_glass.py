@@ -9,7 +9,7 @@ Windows / doors:
 
 Usage:
     python -m object_placement.wall_mounted.inpaint_wall_objects_keep_glass \\
-        --output-dir outputs/living_room9
+        --output-dir outputs/my_room
 
 Outputs written to <output_dir>/wall_mounted/inpainted/
 Segment JSON is updated in-place with inpaint_file fields (same as original script).
@@ -28,30 +28,42 @@ import requests
 from PIL import Image
 
 from Qwen.image_edit_adapter import edit_image as _edit_image
+from object_placement.object_traits import trait
+from object_placement.prompt_text import shorten
 
 EDIT_API_URL = "http://localhost:8000/generate"   # legacy; routed via adapter
 OBJ_IMG_SIZE = 512
 EDIT_STEPS   = 20
 
-# ── Per-type descriptors ──────────────────────────────────────────────────────
-# Window descriptor: generate a real glass window, NOT frame-only.
-# All other descriptors are identical to inpaint_wall_objects.py.
+# ── Prompt families ───────────────────────────────────────────────────────────
+# Each object gets the prompt set of its family, picked from VLM-decided traits;
+# "{t}" in a text is the object's own name.  Openings (windows, doors) never use
+# these prompts: run() sends them to _inpaint_window.
 
-_TYPE_DESCRIPTOR: dict[str, str] = {
-    "window": (
-        "a complete photorealistic window showing all its glass panes and the same outdoor "
-        "view as the reference, on a plain grey background; sharp detail"
-    ),
-    "door": (
-        "a single photorealistic architectural interior door set in its own door frame / jamb, "
-        "viewed straight-on and filling the image, with a visible handle and (if glazed) its "
-        "glass panels — it is a real DOOR, not a picture and not a painting; "
-        "perfectly straight vertical and horizontal edges, full height visible, "
-        "no picture-frame border, no white mat, no artwork, no surrounding room or furniture, "
-        "plain grey background outside the door frame, ultra-sharp, 4K detail"
-    ),
-    "curtain": (
-        "the same curtain panel as in the reference — identical fabric colour, shade, "
+
+def _family(obj_type: str) -> str:
+    if trait(obj_type, "window_covering"):
+        return "covering"
+    if trait(obj_type, "mirror"):
+        return "mirror"
+    if trait(obj_type, "framed_art"):
+        return "framed"
+    if trait(obj_type, "screen"):
+        return "screen"
+    if trait(obj_type, "light_source"):
+        return "ceiling_light" if trait(obj_type, "ceiling_mounted") else "light"
+    if trait(obj_type, "holds_items"):
+        return "holder"
+    return "generic"
+
+
+def _name(obj_type: str) -> str:
+    return "object" if obj_type in ("", "other") else obj_type.replace("_", " ")
+
+
+_DESCRIPTOR: dict[str, str] = {
+    "covering": (
+        "the same {t} as in the reference — identical fabric colour, shade, "
         "texture, and drape pattern; "
         "complete the shape into a full rectangle: straight left edge, straight right edge, "
         "continuous fabric from top header to full hem at the bottom; "
@@ -59,33 +71,24 @@ _TYPE_DESCRIPTOR: dict[str, str] = {
         "no holes, no cutouts, no irregular edges, no wall, no furniture behind it, "
         "ultra-sharp fabric detail, 4K"
     ),
-    "shelf": (
-        "a photorealistic wall shelf unit, clean horizontal boards, "
-        "sharp bracket edges, empty shelves, no wall behind, "
-        "ultra-sharp woodwork detail, 4K"
-    ),
-    "tv": (
-        "a photorealistic flat-screen television, perfectly straight bezel on all four sides, "
-        "blank dark screen, no wall behind, ultra-sharp, 4K"
-    ),
-    "art": (
-        "EXACTLY ONE single framed painting, isolated on a plain grey background; "
-        "only this one painting is visible — nothing else in the entire image; "
-        "same frame style, artwork subject, and colour palette as the reference, "
+    "framed": (
+        "EXACTLY ONE single {t}, isolated on a plain grey background; "
+        "only this one {t} is visible — nothing else in the entire image; "
+        "same frame style, subject, surface and colour palette as the reference, "
         "but rendered sharply at high resolution; "
-        "frame is a complete rectangle with perfectly straight edges on all four sides; "
-        "artwork surface rendered with visible detail, rich colours, fine brushwork or print quality; "
-        "no wall, no other paintings, no other objects, no furniture, museum-quality, 4K"
+        "frame is complete, with perfectly straight edges (or an even curve where the "
+        "reference is round); "
+        "surface rendered with visible detail, rich colours, fine print or paint quality; "
+        "no wall, no other pictures, no other objects, no furniture, museum-quality, 4K"
     ),
     "mirror": (
-        "a photorealistic decorative wall mirror, "
+        "a photorealistic decorative {t}, "
         "complete frame with perfectly straight or curved edges, "
         "smooth reflective surface, no wall behind, ultra-sharp, 4K"
     ),
-    "clock": (
-        "a photorealistic wall clock, complete circular or rectangular housing, "
-        "clearly visible clock face with sharp numerals and hands, "
-        "no wall behind, ultra-sharp, 4K"
+    "screen": (
+        "a photorealistic {t}, perfectly straight bezel on all four sides, "
+        "blank dark screen, no wall behind, ultra-sharp, 4K"
     ),
     "light": (
         "the light fixture EXACTLY as shown in the reference — PRESERVE its actual "
@@ -107,13 +110,8 @@ _TYPE_DESCRIPTOR: dict[str, str] = {
         "no ceiling surface, no wall, no room context, "
         "ultra-sharp, 4K detail"
     ),
-    "radiator": (
-        "a photorealistic radiator, "
-        "clean straight panel edges top and bottom, detailed fin structure, "
-        "no wall behind, ultra-sharp, 4K"
-    ),
-    "other": (
-        "a photorealistic isolated object, clean sharp edges, "
+    "generic": (
+        "a photorealistic {t}, complete and isolated, clean sharp edges, "
         "no wall, no background texture, ultra-sharp, 4K"
     ),
 }
@@ -133,10 +131,10 @@ _GLOBAL_NEG = (
     "distorted, warped, deformed"
 )
 
-_TYPE_NEG: dict[str, str] = {
-    "shelf": (
+_NEG: dict[str, str] = {
+    "holder": (
         # NOTE: deliberately omits the "other objects / additional object" clauses so
-        # the items sitting ON the shelf survive; adds "empty shelf" as a negative.
+        # the items sitting ON it survive; adds "empty shelf" as a negative.
         "blurry, low resolution, low quality, soft focus, "
         "wall, plaster, painted wall, background surface, wall behind, "
         "room interior, floor, ceiling, "
@@ -144,22 +142,7 @@ _TYPE_NEG: dict[str, str] = {
         "missing objects, stripped shelf, "
         "people, border, watermark, cropped, cut-off, distorted"
     ),
-    "door": (
-        "blurry, low resolution, low quality, soft focus, "
-        "picture frame, framed picture, painting, poster, artwork, canvas, wall art, "
-        "white mat, matted border, gallery frame, framed scene, photo frame, "
-        "wall, plaster, painted wall, background surface, wall behind, "
-        "room interior, bedroom, bed, lamp, nightstand, sofa, furniture, floor, ceiling, "
-        "multiple doors, second door, "
-        "people, border, watermark, cropped, cut-off, distorted"
-    ),
-    "window": (
-        "blurry, low resolution, low quality, "
-        "furniture, armchair, table, plant, people, wall, room interior, "
-        "added thick white frame, simplified window, fewer panes than reference, "
-        "watermark, distorted"
-    ),
-    "art": (
+    "framed": (
         "blurry, low resolution, low quality, soft focus, grainy, "
         "wall, plaster, concrete, painted wall, background surface, wall behind, "
         "room interior, floor, ceiling, furniture, "
@@ -168,35 +151,33 @@ _TYPE_NEG: dict[str, str] = {
         "lamp, wall lamp, wall sconce, sconce, brass lamp, metal lamp, light fixture, "
         "lamp shade, lamp head, lamp arm, bulb, light, "
         "curtain, drape, fabric panel, sheer, blinds, "
-        "shelf, mirror, clock, plant, vase, "
-        "any object in front of the painting, foreground occluder, "
-        "any object other than the single framed painting, "
+        "shelf, clock, plant, vase, "
+        "any object in front of the {t}, foreground occluder, "
+        "any object other than the single {t}, "
         "bent frame, warped edges, uneven frame, crooked frame, "
         "people, border, watermark, "
         "cropped, cut-off, distorted"
     ),
-    "curtain": (
+    "covering": (
         "blurry, low resolution, low quality, soft focus, "
         "wall, plaster, concrete, painted wall, background surface, wall behind, "
-        "window frame, window glass, window blind, venetian blind, roller blind, shutter, "
+        "window frame, window glass, "
         "outdoor view, sky, trees, plant, leaves, foliage, potted plant, "
         "room interior, floor, ceiling, furniture, sofa, table, "
         "lamp, sconce, mirror, painting, picture frame, "
-        "any object other than the single curtain panel, "
-        "multiple curtain panels, row of curtains, repeated panels, "
+        "any object other than the single {t}, "
+        "multiple panels, row of panels, repeated panels, "
         "irregular shape, jagged edges, stepped edges, ragged silhouette, torn edges, "
-        "holes, cutouts, missing fabric, partial curtain, incomplete shape, asymmetric cutout, "
+        "holes, cutouts, missing fabric, partial panel, incomplete shape, asymmetric cutout, "
         "people, border, watermark, "
         "cropped, cut-off, distorted"
     ),
 }
 
-_TYPE_CFG: dict[str, float] = {
-    "art":           7.0,   # high: reference often has lamp/curtain occluding painting
-    "curtain":       2.5,
-    "mirror":        4.0,
-    "window":        6.5,   # simple "complete the window, no thick frame" prompt
-    "ceiling_light": 5.0,
+_CFG: dict[str, float] = {
+    "framed":   7.0,   # high: reference often has lamp/curtain occluding the picture
+    "covering": 2.5,
+    "mirror":   4.0,
 }
 _DEFAULT_CFG = 5.0
 
@@ -218,7 +199,9 @@ def _build_prompt(obj_type: str, phrase: str) -> str:
                 f"colour, material and proportions — do not redesign it. Remove "
                 f"everything else (room, other objects, people). Fill any occluded or "
                 f"cut-off parts so nothing is cropped or floating.")
-    descriptor = _TYPE_DESCRIPTOR.get(obj_type, _TYPE_DESCRIPTOR["other"])
+    fam = _family(obj_type)
+    t = _name(obj_type)
+    descriptor = _DESCRIPTOR.get(fam, _DESCRIPTOR["generic"]).format(t=t)
 
     colour_m = re.match(
         r"^((?:light |dark |bright |deep )?\w+(?:\s+\w+)?)\s+" + re.escape(obj_type),
@@ -226,44 +209,38 @@ def _build_prompt(obj_type: str, phrase: str) -> str:
     )
     style_prefix = f"{colour_m.group(1).strip()}, " if colour_m else ""
 
-    if obj_type == "curtain":
+    if fam == "covering":
         reference_instruction = (
             "Preserve the reference exactly — same aspect ratio, same drape pattern, "
             "same fabric colour and folds. "
             "The only change needed: the reference has concave gaps or missing edge regions "
-            "caused by foreground objects (plants, furniture) that were in front of the curtain. "
-            "Fill those gaps seamlessly with matching fabric so the curtain silhouette becomes "
+            f"caused by foreground objects (plants, furniture) that were in front of the {t}. "
+            f"Fill those gaps seamlessly with matching fabric so the {t} silhouette becomes "
             "a clean complete panel. Everything else stays identical to the reference."
         )
-    elif obj_type == "art":
+    elif fam == "framed":
         reference_instruction = (
-            "The reference is a partial cut-out of a single framed painting on a plain "
-            "grey background — only the visible (un-occluded) portion of the painting and "
+            f"The reference is a partial cut-out of a single framed {t} on a plain "
+            f"grey background — only the visible (un-occluded) portion of the {t} and "
             "its frame is shown; the rest of the canvas is solid grey because those parts "
             "were hidden by foreground objects in the original photo. "
-            "Your task: EXTEND the visible painting into a COMPLETE rectangular framed "
-            "painting. Fill every grey region with artwork or frame content that is "
-            "consistent with the visible portion — same artwork style, brushwork, colours, "
+            f"Your task: EXTEND the visible {t} into a COMPLETE framed {t}. "
+            "Fill every grey region with surface or frame content that is "
+            "consistent with the visible portion — same style, colours, "
             "and palette; same frame profile, colour, and thickness. "
             "Snap the outer frame edges to perfectly straight horizontal and vertical "
-            "lines so the final shape is a clean rectangle on all four sides. "
+            "lines so the final shape is a clean rectangle on all four sides (keep a round "
+            "or oval outline if the reference has one). "
             "Do NOT introduce any new object — no lamp, no sconce, no curtain, no second "
-            "painting, no furniture. Background outside the rectangular frame stays the "
-            "same plain grey. The result is one isolated complete framed painting."
+            "picture, no furniture. Background outside the frame stays the "
+            f"same plain grey. The result is one isolated complete framed {t}."
         )
-    elif obj_type == "window":
-        reference_instruction = (
-            "Complete this partial, occluded window into one whole, complete window: remove "
-            "any furniture or plant in front of it and fill those areas (and any grey gaps) "
-            "with the same glass panes, mullions and outdoor view. Do not add a thick white "
-            "outer frame; a later rectification step refines the geometry."
-        )
-    elif obj_type == "shelf":
-        # A shelf is defined by what sits on it — keep the objects, don't empty it.
+    elif fam == "holder":
+        # Defined by what sits on it — keep the objects, don't empty it.
         # Return early so the generic "EXACTLY ONE object / no other items" tail (which
-        # would strip the shelf contents) is NOT appended.
+        # would strip its contents) is NOT appended.
         return (
-            f"{style_prefix}a photorealistic wall-mounted shelf unit, isolated on a solid "
+            f"{style_prefix}a photorealistic wall-mounted {t}, isolated on a solid "
             "plain grey background, WITH every object that rests on its shelves kept exactly "
             "as in the reference — books, vases, frames, boxes, plants and decor stay in their "
             "original positions, colours, sizes and proportions. Do NOT empty the shelves and "
@@ -386,12 +363,13 @@ def _inpaint_window(canvas: Image.Image, phrase: str) -> Image.Image | None:
 def _call_edit(canvas: Image.Image, obj_type: str, phrase: str,
                text_driven: bool = False) -> Image.Image | None:
     prompt = _build_prompt(obj_type, phrase)
-    neg    = _TYPE_NEG.get(obj_type, _GLOBAL_NEG)
-    cfg    = _TYPE_CFG.get(obj_type, _DEFAULT_CFG)
+    fam    = _family(obj_type)
+    neg    = _NEG[fam].format(t=_name(obj_type)) if fam in _NEG else _GLOBAL_NEG
+    cfg    = _CFG.get(fam, _DEFAULT_CFG)
     if text_driven:      # Hunyuan could not mesh the crop: let the prompt lead
         cfg = max(cfg * 1.8, 7.0)
 
-    print(f"  prompt (cfg={cfg}): {prompt[:120]}")
+    print(f"  prompt (cfg={cfg}): {shorten(prompt, 220)}")
 
     out_w, out_h = _aspect_size(canvas)
     payload = {
@@ -470,7 +448,8 @@ def run(output_dir: str | Path,
 
         canvas = Image.open(canvas_path).convert("RGB")
 
-        if obj_type in ("window", "door"):
+        is_opening = trait(obj_type, "wall_opening")
+        if is_opening:
             # Pad generously on all sides so the model has room to add frame edges.
             pad = max(80, max(canvas.width, canvas.height) // 5)
             padded = Image.new("RGB",
@@ -479,7 +458,7 @@ def run(output_dir: str | Path,
             padded.paste(canvas, (pad, pad))
             canvas = padded
 
-        if obj_type in ("window", "door"):
+        if is_opening:
             result = _inpaint_window(canvas, phrase)
         else:
             result = _call_edit(canvas, obj_type, phrase,

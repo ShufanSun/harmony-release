@@ -25,8 +25,8 @@ GLBs unchanged.
 
 Usage:
     python -m object_placement.ceiling.segment_ceiling_objects \\
-        --output-dir outputs/front3d/rgb_003200 \\
-        --image outputs/front3d/rgb_003200/ref.png
+        --output-dir outputs/my_room \\
+        --image outputs/my_room/ref.png
 """
 from __future__ import annotations
 

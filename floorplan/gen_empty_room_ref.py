@@ -20,22 +20,22 @@ Output: <scene_dir>/empty_room_ref.png
 Setup (Qwen):
     # Start the server first:
     cd Qwen && uvicorn img_server:app --port 8000
-    python floorplan/gen_empty_room_ref.py --scene outputs/front3d/rgb_006006
+    python floorplan/gen_empty_room_ref.py --scene outputs/my_room
 
 Setup (Gemini):
     export GEMINI_API_KEY="AIza..."
-    python floorplan/gen_empty_room_ref.py --scene outputs/front3d/rgb_006006 --backend gemini
+    python floorplan/gen_empty_room_ref.py --scene outputs/my_room --backend gemini
 
 Usage:
     # Single scene (Qwen):
-    python floorplan/gen_empty_room_ref.py --scene outputs/front3d/rgb_006006
+    python floorplan/gen_empty_room_ref.py --scene outputs/my_room
 
     # All scenes (Gemini):
-    python floorplan/gen_empty_room_ref.py --root outputs/front3d --backend gemini --skip-existing
+    python floorplan/gen_empty_room_ref.py --root outputs/my_rooms --backend gemini --skip-existing
 
     # Specific scenes:
-    python floorplan/gen_empty_room_ref.py --root outputs/front3d \\
-        --only rgb_006006 rgb_004818 --backend qwen
+    python floorplan/gen_empty_room_ref.py --root outputs/my_rooms \\
+        --only my_room_a my_room_b --backend qwen
 """
 from __future__ import annotations
 
@@ -74,6 +74,12 @@ PROMPT_REMOVE = (
     "coat hangers, clothes racks, fans, radiators, speakers, bins, boxes. "
     "The output MUST contain zero objects — only bare walls, bare floor, bare ceiling. "
     "Fill every removed region with the surrounding surface colour."
+)
+
+PROMPT_REMOVE_SHORT = (
+    "Remove all furniture, decorations, lamps, rugs and objects from this room. "
+    "Keep the walls, floor, ceiling, windows, doors and the camera view exactly the "
+    "same, and fill the removed areas with the surrounding wall and floor surfaces."
 )
 
 # Pass 2 — inpaint cleanup (low cfg_scale): smooth and blend the filled regions,
@@ -141,16 +147,21 @@ def _call_qwen(ref_path: Path, timeout: int = 300) -> bytes:
     except Exception:
         W, H = 1296, 968
 
-    # Pass 1 — aggressive removal (high cfg_scale)
-    print(f"[gen_empty] qwen pass1 (removal)  ref={ref_path.name}  {W}×{H}")
+    # Pass 1 — removal.  With Qwen-Image-Edit (8-bit):
+    # the long object-list prompt at cfg 7.5 with the long negative prompt
+    # returned the photo UNCHANGED (emptiness 3-7 of 20, every attempt); a
+    # short "remove everything, keep the room and view" prompt at cfg 4 emptied
+    # the room and kept the camera view.  SCENEWEAVE_EMPTY_PROMPT=long = old.
+    _long = os.environ.get("SCENEWEAVE_EMPTY_PROMPT", "short") == "long"
+    print(f"[gen_empty] qwen pass1 (removal, {'long' if _long else 'short'} prompt)  ref={ref_path.name}  {W}×{H}")
     pass1 = edit_image({
-        "prompt":              PROMPT_REMOVE,
-        "negative_prompt":     NEG_PROMPT,
+        "prompt":              PROMPT_REMOVE if _long else PROMPT_REMOVE_SHORT,
+        "negative_prompt":     NEG_PROMPT if _long else " ",
         "reference_image":     ref_b64,
         "width":               W,
         "height":              H,
-        "num_inference_steps": 35,
-        "true_cfg_scale":      7.5,   # high: force complete object removal
+        "num_inference_steps": 35 if _long else 30,
+        "true_cfg_scale":      7.5 if _long else 4.0,
         "num_images":          1,
     }, backend="qwen", timeout=timeout)
     pass1_b64 = pass1["images"][0]

@@ -14,11 +14,11 @@ Falls back to simple foreground-bbox crop if SAM is unavailable or fails.
 
 Usage:
     python -m object_placement.wall_mounted.rectify_windows \\
-        --output-dir outputs/living_room9
+        --output-dir outputs/my_room
 
     # Save as separate files instead of overwriting:
     python -m object_placement.wall_mounted.rectify_windows \\
-        --output-dir outputs/living_room9 --suffix _rect
+        --output-dir outputs/my_room --suffix _rect
 """
 
 from __future__ import annotations
@@ -185,8 +185,9 @@ def run(output_dir: str | Path, suffix: str = "", device: str = "cuda") -> None:
     with open(results_p) as f:
         data = json.load(f)
 
+    from object_placement.object_traits import any_trait
     for seg in data.get("segments", []):
-        if seg.get("type") not in ("window", "door", "art"):
+        if not any_trait(seg.get("type"), "wall_opening", "framed_art"):
             continue
         inpaint_file = seg.get("inpaint_file")
         if not inpaint_file:

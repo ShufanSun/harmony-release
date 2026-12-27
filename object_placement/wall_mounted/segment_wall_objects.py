@@ -15,7 +15,7 @@ Pipeline:
 Usage:
     python -m object_placement.wall_mounted.segment_wall_objects \\
         --output-dir outputs/20260331_031530 \\
-        --image data/indoor_images/living_room9.jpg
+        --image data/indoor_images/my_room.jpg
 """
 
 from __future__ import annotations
@@ -51,6 +51,7 @@ VLM_API_URL    = "http://localhost:8080/v1/chat/completions"
 
 # Route VLM chat through the shared backend router (Qwen local / gpt-5.5 NVIDIA).
 from object_placement.vlm_backend import vlm_post as _vlm_post
+from object_placement.object_traits import trait
 BOX_THRESHOLD  = 0.22   # was 0.28 — lowered so unusual window shapes
                          # (floor-to-ceiling glass walls, narrow transom
                          # strips) survive GroundingDINO's box filter.
@@ -508,7 +509,7 @@ def _sam_segment_box(predictor, image_np: np.ndarray, box_px: list[int],
     bx1, by1, bx2, by2 = box_px
     bw, bh = max(1, bx2 - bx1), max(1, by2 - by1)
     # Allow a small frame-overhang outside the GDINO box.
-    overhang = 0.10 if obj_type in ("window", "door") else 0.05
+    overhang = 0.10 if trait(obj_type, "wall_opening") else 0.05
     dx1 = max(0, int(bx1 - bw * overhang))
     dy1 = max(0, int(by1 - bh * overhang))
     dx2 = min(W, int(bx2 + bw * overhang))
@@ -597,7 +598,7 @@ def _save_canvas(image_np: np.ndarray, mask: np.ndarray, path: Path,
         return
 
     H, W = image_np.shape[:2]
-    is_window_or_door = obj_type in ("window", "door")
+    is_window_or_door = trait(obj_type, "wall_opening")
 
     # Window/door: take the OUTER bounding box of (SAM mask ∪ detection bbox).
     # The mask and bbox may not perfectly agree — combining both ensures the

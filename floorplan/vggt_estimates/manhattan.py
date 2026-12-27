@@ -10,11 +10,11 @@ them onto the reference image.
 Usage
 -----
     python -m floorplan.vggt_estimates.manhattan \\
-        --vggt-out outputs/vggt_office5 \\
-        --image    data/indoor_images/office5.jpg
+        --vggt-out outputs/vggt_my_room \\
+        --image    path/to/room.jpg
 
     from floorplan.vggt_estimates.manhattan import estimate_and_visualize
-    estimate_and_visualize("outputs/vggt_office5", "data/indoor_images/office5.jpg")
+    estimate_and_visualize("outputs/vggt_my_room", "path/to/room.jpg")
 """
 from __future__ import annotations
 
@@ -43,7 +43,7 @@ def _load_outputs(vggt_out_dir: str, frame: int = 0) -> dict:
     if missing:
         raise FileNotFoundError(
             "VGGT output directory is missing required files: "
-            f"{missing}. Expected a raw VGGT output folder such as outputs/vggt_office5, "
+            f"{missing}. Expected a raw VGGT output folder such as outputs/vggt_my_room, "
             "not the main HARMONY walls output folder."
         )
 

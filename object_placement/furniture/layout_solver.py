@@ -15,7 +15,7 @@ in two stages (translation+scale, then unlock rotation) with an explicit
 current cascade lacks:
 
   1. ONE objective.  Passes cannot silently undo each other, because they
-     are simultaneous terms rather than sequential writes.  (office8:
+     are simultaneous terms rather than sequential writes.  (E.g.
      mask_align dragged the facing-placed chair back 1.34 m; `facing` and
      `mask_align` are now competing terms and the optimum is the trade-off.)
   2. A PRIOR REGULARISER.  In the cascade a 1.34 m drag or a 1 m
@@ -38,7 +38,7 @@ third_party/the 3D generator) is the upgrade path if the silhouette fit is too l
 
 Geometry note: every term is evaluated on TRANSFORMED MESH VERTICES, never on
 cached size_m scalars.  That is deliberate — the width_m/depth_m-vs-raw-axis
-confusion that caused the office8 desk bug cannot occur here by construction.
+confusion that caused a mis-sized desk cannot occur here by construction.
 
 Usage:
     python layout_solver.py <scene_dir> [--out NAME] [--dry-run]

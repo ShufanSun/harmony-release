@@ -26,9 +26,16 @@ import os
 import numpy as np
 from PIL import Image, ImageDraw
 
-_FLOOR_TYPES_SKIP = ("rug", "carpet", "mat", "curtain", "painting", "art", "mirror", "window",
-                     "door", "tv", "television", "pendant", "chandelier", "ceiling",
-                     "pillow", "cushion", "throw", "blanket", "towel", "bag")
+from object_placement.object_traits import any_trait
+
+
+def _no_height_cue(t: str) -> bool:
+    """Flat, wall/ceiling-hung, soft or screen items: their height says nothing
+    about the room's scale."""
+    return any_trait(t, "floor_covering", "window_covering", "flat_on_wall", "wall_opening",
+                     "wall_mounted", "ceiling_mounted", "soft_textile", "screen")
+
+
 _CAM_H = (1.3, 0.25)       # metres, sigma in log-space-ish weight
 _CEIL_H = (2.7, 0.15)
 
@@ -94,6 +101,9 @@ def _outdoor(run) -> bool:
         return False
 
 
+_HEIGHTS_CACHE: dict = {}
+
+
 def _vlm_heights(photo: Image.Image, segs: list[dict], outdoor: bool = False) -> dict[int, float]:
     try:
         from object_placement.vlm_backend import vlm_post
@@ -109,11 +119,10 @@ def _vlm_heights(photo: Image.Image, segs: list[dict], outdoor: bool = False) ->
     if outdoor:
         txt = ("Numbered red boxes mark objects standing on the ground in this outdoor photo:\n" + listing +
                "\nFor EACH number give the object's real overall HEIGHT in metres (ground to its top), "
-               "as this specific object would measure: judge its type and proportions against typical "
-               "sizes (sedan ~1.45, hatchback ~1.5, SUV ~1.7, van ~1.9-2.0, bench ~0.8, bollard ~0.9-1.0, "
-               "parking-ticket kiosk / booth ~2.3-2.6, adult person ~1.7).  Skip trees, street lamps, "
-               "buildings and anything whose real height varies a lot, and anything whose top is cut off "
-               "by the photo edge.\nRespond with ONLY a JSON array: [{\"i\": 0, \"h\": 1.45}, ...]")
+               "as this specific object would measure: judge its type, model and proportions against "
+               "the typical real heights of objects of that type (e.g. a car ~1.5, an adult person ~1.7).  "
+               "Skip anything whose real height varies a lot between examples of its type (trees, "
+               "buildings, poles), and anything whose top is cut off by the photo edge.\nRespond with ONLY a JSON array: [{\"i\": 0, \"h\": 1.45}, ...]")
     else:
      txt = ("Numbered red boxes mark furniture in this room photo:\n" + listing +
            "\nFor EACH number give the object's real overall HEIGHT in metres (floor to its top), "
@@ -147,7 +156,7 @@ def estimate(run: str | Path, photo: str | Path | None = None, verbose: bool = T
         data = json.loads(seg_p.read_text())
         for s in data.get("segments", []):
             t = str(s.get("type") or s.get("phrase") or "").lower()
-            if any(k in t for k in _FLOOR_TYPES_SKIP) or not s.get("mask_file"):
+            if not s.get("mask_file") or _no_height_cue(t):
                 continue
             mp = run / "furniture" / "segmented" / s["mask_file"]
             if mp.exists():
@@ -156,28 +165,131 @@ def estimate(run: str | Path, photo: str | Path | None = None, verbose: bool = T
         if segs:
             obj_union = np.any([s["_mask"] for s in segs], axis=0)
     P, k, (h, w) = _vggt_points_in_room(run, cam, lo, hi, obj_union)
+    try:
+        _T0, _D0, _p0 = _room_depth(cam, lo, hi, h, w)
+        _rays = (_D0, np.asarray(_p0, float))
+    except Exception:
+        _rays = None
+    # Heights are measured from VGGT's OWN floor, not from our box's floor plane: the
+    # two disagree by the fit error (e.g. VGGT's floor 0.2 m below the box
+    # floor, so the toilet measured 0.18 m, every piece voted "bigger" and the room
+    # was scaled x2.5 to 6.2 x 11.8 m with a 7.2 m ceiling).  Floor level = median
+    # height of the VGGT points at object-free pixels where our box shows floor.
+    floor_y = float(lo[1])
+    if os.environ.get("SCENEWEAVE_SCALE_FLOOR_REF", "1") != "0":
+        try:
+            T_, D_, pos_ = _room_depth(cam, lo, hi, h, w)
+            Pb = pos_ + np.where(np.isfinite(T_), T_, 0)[..., None] * D_
+            fl = np.isfinite(T_) & (np.abs(Pb[..., 1] - lo[1]) < 0.02) & np.isfinite(P[..., 1])
+            if obj_union is not None:
+                fl &= ~(np.array(Image.fromarray(obj_union.astype(np.uint8) * 255).resize((w, h))) > 0)
+            if fl.sum() > 200:
+                # a low percentile, not the median: furniture that a fragmentary object
+                # mask leaves uncovered counts as "floor" here and drags the median up
+                # (e.g. floor +0.4 m above the box floor, every object measured short,
+                # the room scaled x1.7-1.8)
+                floor_y = float(np.percentile(P[..., 1][fl],
+                                              float(os.environ.get("SCENEWEAVE_SCALE_FLOOR_PCT", "10"))))
+                if verbose:
+                    print(f"[scale] VGGT floor {floor_y - float(lo[1]):+.3f} m from the box floor "
+                          f"({int(fl.sum())} px)")
+        except Exception:
+            floor_y = float(lo[1])
     if segs:
         ph = Image.open(photo or next(run.glob("*.png"))).convert("RGB")
-        heights = _vlm_heights(ph, segs, outdoor=_outdoor(run))
+        # one answer per room and object set: the room_scale cross-check re-runs
+        # estimate() and must see the SAME heights ("the VLM heights are fixed");
+        # re-asking cost a call and gave different numbers (e.g. 0.75 -> 0.70 m)
+        _hk = (str(Path(run).resolve()), tuple((s.get("index"), tuple(s.get("box_px") or ()),
+                                              s.get("phrase") or s.get("type")) for s in segs))
+        heights = _HEIGHTS_CACHE.get(_hk) or _vlm_heights(ph, segs, outdoor=_outdoor(run))
+        if heights:                                   # a failed call is asked again next time
+            _HEIGHTS_CACHE[_hk] = heights
         for s in segs:
+            t_ = str(s.get("type") or s.get("phrase") or "").lower()
             hv = heights.get(int(s["index"]))
             if not hv or hv <= 0.1:
                 continue
             m = np.array(Image.fromarray(s["_mask"].astype(np.uint8) * 255).resize((w, h))) > 0
             if m[0].any() or m.sum() < 30:            # top cut by the frame / too small
                 continue
+            # cut off at a side or the bottom along much of its extent (e.g. a floor lamp
+            # at the right edge: its visible part is a fraction of it)
+            ys_, xs_ = np.nonzero(m)
+            _hh = ys_.max() - ys_.min() + 1; _ww = xs_.max() - xs_.min() + 1
+            if (m[:, 0].sum() > 0.2 * _hh or m[:, -1].sum() > 0.2 * _hh
+                    or m[-1].sum() > 0.2 * _ww):
+                if verbose:
+                    print(f"[scale] {s.get('type')}: cut off by the frame — no vote")
+                continue
             y = P[..., 1][m]; y = y[np.isfinite(y)]
             if len(y) < 30:
                 continue
-            top = float(np.percentile(y, 97)) - float(lo[1])
-            bot = float(np.percentile(y, 0.5)) - float(lo[1])   # thin legs: lowest few points
+            top = float(np.percentile(y, 97)) - floor_y
+            bot = float(np.percentile(y, 0.5)) - floor_y   # thin legs: lowest few points
+            # A fragmentary mask measures the fragment, not the object (e.g. a chair's
+            # mask can be only the cushion on its seat, so it measured
+            # 0.51 m for a 1.02 m chair, voted x2.06 and the room came out 30% too big).
+            # When the mask spans much less of the object's box than its full height, take
+            # the top from the box instead: where the ray through the box's top edge
+            # reaches the object's own distance (its VGGT points, which a fragment still
+            # gives).  A whole mask keeps its measured top.
+            _bx = s.get("box_px")
+            if _rays is not None and _bx and len(_bx) == 4:
+                try:
+                    _Hm, _Wm = s["_mask"].shape
+                    _my = np.nonzero(s["_mask"].any(1))[0]
+                    _bh = max(1.0, float(_bx[3]) - float(_bx[1]))
+                    _cov = (_my.max() - _my.min() + 1) / _bh if len(_my) else 0.0
+                    if _cov < float(os.environ.get("SCENEWEAVE_SCALE_MASK_COVER", "0.8")):
+                        _Dr, _pr = _rays
+                        rt = int(np.clip(float(_bx[1]) * h / _Hm, 0, h - 1))
+                        ct = int(np.clip(0.5 * (float(_bx[0]) + float(_bx[2])) * w / _Wm, 0, w - 1))
+                        Pm_ = P[m]; Pm_ = Pm_[np.isfinite(Pm_).all(1)]
+                        d_o = float(np.median(np.hypot(Pm_[:, 0] - _pr[0], Pm_[:, 2] - _pr[2])))
+                        dv = _Dr[rt, ct]; hz = float(np.hypot(dv[0], dv[2]))
+                        if hz > 1e-6 and d_o > 0.2:
+                            top_b = float(_pr[1] + d_o * dv[1] / hz) - floor_y
+                            if verbose:
+                                print(f"[scale] {s.get('type')}: mask covers {_cov:.0%} of its box "
+                                      f"— top from the box {top_b:.2f} m (mask {top:.2f} m)")
+                            if top_b > top:
+                                top = top_b
+                except Exception:
+                    pass
             # floor-standing only: an item resting on other furniture (pillows on a
             # sofa) has its base well above the floor and measures the sofa, not itself
-            if top > 0.05 and bot < 0.3 * top:
+            # Furniture that always stands on the floor votes with its top height even
+            # when VGGT only sees its top (e.g. a desk with dark legs: the points in
+            # the desk mask were all tabletop, bot 0.39 vs top 0.41, and no object
+            # voted; the room was scaled from the camera height alone and every desk
+            # came out 0.4 m tall).
+            # Does it stand on the floor?  Measured, not named: the ray through the lowest
+            # pixel of its mask must meet the floor about where the object itself is (its
+            # VGGT points' horizontal distance).  A desk whose dark legs VGGT misses still
+            # passes (its mask reaches the floor); a bottle on a shelf does not (the ray
+            # under it hits the floor far behind) -- otherwise shelf bottles get
+            # counted as floor furniture, vote x0.2-0.3 and the ceiling comes out 1.78 m.
+            _fs = False
+            try:
+                if _rays is not None:
+                    _Dr, _pr = _rays
+                    rb = int(ys_.max()); cb = int(np.median(xs_[ys_ >= ys_.max() - 2]))
+                    d = _Dr[rb, cb]
+                    if d[1] < -1e-3:
+                        tf = (floor_y - _pr[1]) / d[1]
+                        hit = _pr + tf * d
+                        d_floor = float(np.hypot(hit[0] - _pr[0], hit[2] - _pr[2]))
+                        Pm = P[m]; Pm = Pm[np.isfinite(Pm).all(1)]
+                        d_obj = float(np.median(np.hypot(Pm[:, 0] - _pr[0], Pm[:, 2] - _pr[2])))
+                        _fs = 0.7 * d_obj <= d_floor <= 1.35 * d_obj
+            except Exception:
+                _fs = False
+            if top > 0.05 and (bot < 0.3 * top or (_fs and top > 0.15)):
                 # low objects (coffee tables) turn a few cm of noise into a big ratio
                 votes.append((f"obj:{s.get('type')}", hv / top, 1.0 if hv >= 0.6 else 0.4))
     # camera height
-    camh = float(cam["position_m"][1]) - float(lo[1])
+    camh = float(cam["position_m"][1]) - floor_y
     if camh > 0.1 and _outdoor(run):
         # outdoor photos are taken from anywhere (street level to a balcony): a weak
         # prior only, used when no object can vote
@@ -210,14 +322,22 @@ def estimate(run: str | Path, photo: str | Path | None = None, verbose: bool = T
         return {"scale": 1.0, "votes": [], "k": k}
     ls = np.log([v[1] for v in votes]); ws = np.array([v[2] for v in votes])
     o = np.argsort(ls); cw = np.cumsum(ws[o]) / ws.sum()
-    s = float(np.exp(ls[o][np.searchsorted(cw, 0.5)]))
+    i = int(np.searchsorted(cw, 0.5))
+    # weighted median: when the cumulative weight lands exactly on one half the median
+    # lies between two cues; taking the lower one let a 2-cue tie always pick the
+    # smaller room (e.g. cabinet x1.10 vs camera height x0.71 -> x0.71, 1.78 m
+    # ceiling).  Split the tie (geometric mean).
+    if i + 1 < len(cw) and abs(cw[i] - 0.5) < 1e-9:
+        s = float(np.exp(0.5 * (ls[o][i] + ls[o][i + 1])))
+    else:
+        s = float(np.exp(ls[o][i]))
     s = float(np.clip(s, 0.1, 10.0) if _outdoor(run) else np.clip(s, 0.4, 2.5))
     raw = s
     # dead band: the cues are only ~10% accurate, so a small correction is as likely
     # to hurt as help (3D-FRONT test: rooms already within 10% got worse)
     if abs(np.log(s)) < np.log(float(os.environ.get("SCENEWEAVE_SCALE_DEADBAND", "1.08"))):
         s = 1.0
-    res = {"scale": round(s, 4), "raw_scale": round(raw, 4), "votes": [(n, round(float(v), 3), w_) for n, v, w_ in votes], "k": k}
+    res = {"scale": round(s, 4), "raw_scale": round(raw, 4), "floor_offset_m": round(floor_y - float(lo[1]), 4), "votes": [(n, round(float(v), 3), w_) for n, v, w_ in votes], "k": k}
     if verbose:
         print(f"[scale] fused room scale ×{s:.3f} from {len(votes)} cue(s): "
               + ", ".join(f"{n}={v:.2f}" for n, v, _ in votes))

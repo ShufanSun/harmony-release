@@ -5,12 +5,13 @@ so the path-traced Blender scene has no rug. This builds a textured quad on the
 floor from the carpet's segmentation crop+mask and the camera, writing
 <scene>/lightings/objects/carpet.glb, which render_blender picks up automatically.
 
-    python lighting_module/bake_carpet.py --scene outputs/.../living_room8
+    python lighting_module/bake_carpet.py --scene outputs/my_room
 """
 import argparse
 import glob
 import json
 import os
+import re
 import sys
 
 import numpy as np
@@ -20,30 +21,28 @@ from pygltflib import GLTF2
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from object_placement.furniture.place_furniture_vggt import _camera_axes
+from object_placement.object_traits import trait
 
 
 # Segment files are named segment_<index>_<type>_{crop,mask}.png, and the type
-# word is whatever segmentation called the floor covering: "carpet" (older
-# runs), "rug" or "area_rug" (unified segmentation types every floor covering
-# "rug"). Match the placement's own segment index together with a floor-covering
-# word, so the bake uses the crop of the rug that was placed (re-segmented passes
-# leave stale files that reuse an index, e.g. segment_03_rug next to
-# segment_03_sofa); fall back to the word alone.
-_CARPET_WORDS = ("carpet", "rug", "area_rug", "floor_mat", "doormat", "mat")
-
-
+# word is whatever segmentation called the floor covering.  Match the
+# placement's own segment index together with a floor-covering type, so the
+# bake uses the crop of the rug that was placed (re-segmented passes leave stale
+# files that reuse an index, e.g. a rug and a sofa segment under one index);
+# fall back to any floor-covering segment.
 def _carpet_segment_files(D: str, plc: dict) -> tuple[list, list]:
     seg = f"{D}/furniture/segmented"
     idx = plc.get("index")
-    pats = [f"segment_{idx:02d}_{{w}}"] if isinstance(idx, int) and idx >= 0 else []
-    pats.append("segment_*_{w}")
+    pats = [f"segment_{idx:02d}_*_crop.png"] if isinstance(idx, int) and idx >= 0 else []
+    pats.append("segment_*_crop.png")
     for pat in pats:
-        for w in _CARPET_WORDS:
-            stem = pat.format(w=w)
-            crop_p = sorted(glob.glob(f"{seg}/{stem}_crop.png"))
-            mask_p = sorted(glob.glob(f"{seg}/{stem}_mask.png"))
-            if crop_p and mask_p:
-                return crop_p, mask_p
+        for crop in sorted(glob.glob(f"{seg}/{pat}")):
+            m = re.match(r"segment_\d+_(.+)_crop\.png$", os.path.basename(crop))
+            if not m or not trait(m.group(1), "floor_covering"):
+                continue
+            mask = crop[: -len("_crop.png")] + "_mask.png"
+            if os.path.exists(mask):
+                return [crop], [mask]
     return [], []
 
 

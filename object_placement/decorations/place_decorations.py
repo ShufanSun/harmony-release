@@ -17,7 +17,7 @@ Placement types:
 
 Usage:
     python -m object_placement.decorations.place_decorations \
-        --output-dir outputs/office8
+        --output-dir outputs/my_room
 """
 
 from __future__ import annotations
@@ -36,158 +36,164 @@ import requests
 
 VLM_API_URL = "http://localhost:8080/v1/chat/completions"
 from object_placement.vlm_backend import vlm_post as _vlm_post
+from object_placement.object_traits import any_trait, trait, typical_size_m
 
-# Common-sense real-world size fallbacks (width, height, depth in metres).
-# Used when VLM call fails. Keys are substring-matched against phrase.
-# (keyword, min_h, max_h, max_footprint_w, max_footprint_d)
-# max_footprint caps width/depth AFTER uniform scale to prevent absurd proportions
-_SIZE_CLAMPS: list[tuple[str, float, float, float, float]] = [
-    # Monitor cap widened: silhouettes commonly want ~15-30% more than the
-    # VLM's first guess (proj is mesh-only, mask includes anti-aliased halo).
-    ("computer monitor",  0.25, 0.85,  0.95, 0.45),
-    ("monitor",           0.25, 0.85,  0.95, 0.45),
-    ("laptop",            0.02, 0.05,  0.40, 0.30),
-    ("keyboard",          0.02, 0.06,  0.50, 0.25),
-    # Lamp cap moderated: generated desk-lamp GLBs often have native_w ≈ 10×
-    # native_h, so even tight uniform scaling produces a wide footprint.
-    # 0.90m wide left lamps sprawling across coffee tables and overlapping
-    # monitors / keyboards.  0.55m wide × 0.45m deep is a more realistic cap
-    # while still letting silhouette refinement grow the lamp from the VLM's
-    # initial guess (~0.30-0.40m base footprint typical).
-    # Min heights bumped: a 14cm "lamp" looks like a paperweight; real desk
-    # lamps are 35-60cm tall.  Silhouette refinement was shrinking lamps below
-    # recognisable size when the photo masks were small / partially occluded.
-    ("desk lamp",         0.40, 1.15,  0.85, 0.65),
-    ("floor lamp",        1.20, 2.20,  0.90, 0.90),
-    ("lamp",              0.35, 1.15,  0.85, 0.65),
-    # Book stack: cap bumped to 0.50m so silhouette can grow a stack to
-    # match the photo's "books span the table diameter" appearance.  Min
-    # height bumped 0.18→0.22 so the default render starts taller.
-    ("book",              0.22, 0.45,  0.50, 0.50),
-    ("books",             0.22, 0.45,  0.50, 0.50),
-    ("pillow",            0.30, 0.60,  0.60, 0.20),
-    ("cushion",           0.25, 0.55,  0.55, 0.20),
-    # Vase / plant min heights bumped: a 13cm "vase" reads as a knickknack.
-    # Real decorative vases on desks/coffee_tables are 22-35cm.  Small potted
-    # plants sit around 25-40cm including the pot.
-    ("vase",              0.22, 0.50,  0.20, 0.20),
-    ("plant",             0.30, 0.80,  0.40, 0.40),
-    ("mug",               0.08, 0.15,  0.12, 0.12),
-    ("cup",               0.08, 0.15,  0.12, 0.12),
-    ("bowl",              0.05, 0.15,  0.25, 0.25),
-    ("remote",            0.02, 0.05,  0.08, 0.22),
-    ("tray",              0.03, 0.10,  0.50, 0.40),
-]
+
+def _size_clamp(phrase: str):
+    """(min_h, max_h, max_footprint_w, max_footprint_d) in metres from the
+    object's typical size, or None when it is unknown.  max_footprint caps
+    width/depth AFTER uniform scale to prevent absurd proportions."""
+    sz = typical_size_m(phrase)
+    if not sz or sz[2] <= 0:
+        return None
+    w, d, h = sz
+    return 0.65 * h, 1.8 * h, 2.0 * max(w, 1e-3), 2.0 * max(d, 1e-3)
+
+
+def _lying_flat(phrase: str, w: float, d: float, h: float) -> bool:
+    """The object is laid flat (height = thickness) although its kind usually
+    stands taller, e.g. books lying down.  A minimum-height rule must not apply
+    then: uniform scaling to reach it would turn the item into a giant slab."""
+    sz = typical_size_m(phrase)
+    if not sz:
+        return False
+    tw, td, th = sz
+    avg_horiz = (w + d) / 2.0
+    return avg_horiz > 1e-3 and h < avg_horiz * 0.5 and th >= 0.5 * (tw + td) / 2.0
+
 
 def _clamp_vlm_size(phrase: str, size_dict: dict) -> dict:
     """Clamp VLM height to plausible range and enforce max footprint per object type.
 
-    Special case for books: detect lying-flat vs standing-upright from the
-    VLM's own aspect ratio.  When height << width/depth, the books are
-    flat-laid on a surface (height = stack thickness, ~3-15 cm) and we
-    skip the tall min-height clamp — uniform scaling on a clamped-up
-    height would scale width/depth proportionally and produce a giant
-    slab.  When height ≳ width/depth, books are an upright stack and the
-    standard clamp applies.
+    Lying-flat case: when the VLM's own size says height << width/depth
+    while the typical object stands taller (e.g. books laid flat, height =
+    stack thickness) we skip the min-height clamp — uniform scaling on a
+    clamped-up height would scale width/depth proportionally and produce a
+    giant slab.  Otherwise the standard clamp applies.
     """
-    pl = phrase.lower()
-    for kw, lo, hi, max_w, max_d in _SIZE_CLAMPS:
-        if kw in pl:
-            h = float(size_dict.get("height", size_dict.get("height_m", 0.3)))
-            w = float(size_dict.get("width",  size_dict.get("width_m",  h)))
-            d = float(size_dict.get("depth",  size_dict.get("depth_m",  h)))
-            _is_book = kw in ("book", "books")
-            _avg_horiz = (w + d) / 2.0
-            _flat_book = (_is_book
-                          and _avg_horiz > 1e-3
-                          and h < _avg_horiz * 0.5)
-            if _flat_book:
-                # Lying flat: keep the VLM's thickness (with a generous
-                # absolute floor so the 3D generator doesn't render a 1 mm sliver).
-                clamped = max(0.02, min(hi, h))
-                if abs(clamped - h) > 0.001:
-                    print(f"    [size_clamp] '{kw}' (lying flat — h={h:.2f}m << "
-                          f"avg(w,d)={_avg_horiz:.2f}m): height {h:.3f}→"
-                          f"{clamped:.3f} m (skipped tall-stack min)")
-            else:
-                clamped = max(lo, min(hi, h))
-                if abs(clamped - h) > 0.001:
-                    print(f"    [size_clamp] '{kw}': height {h:.3f}→{clamped:.3f} m")
-            return {**size_dict, "height": clamped,
-                    "_max_footprint_w": max_w, "_max_footprint_d": max_d}
+    kw = phrase
+    cl = _size_clamp(phrase)
+    if cl is not None:
+        lo, hi, max_w, max_d = cl
+        h = float(size_dict.get("height", size_dict.get("height_m", 0.3)))
+        w = float(size_dict.get("width",  size_dict.get("width_m",  h)))
+        d = float(size_dict.get("depth",  size_dict.get("depth_m",  h)))
+        _avg_horiz = (w + d) / 2.0
+        if _lying_flat(phrase, w, d, h):
+            # Lying flat: keep the VLM's thickness (with a generous
+            # absolute floor so the 3D generator doesn't render a 1 mm sliver).
+            clamped = max(0.02, min(hi, h))
+            if abs(clamped - h) > 0.001:
+                print(f"    [size_clamp] '{kw}' (lying flat — h={h:.2f}m << "
+                      f"avg(w,d)={_avg_horiz:.2f}m): height {h:.3f}→"
+                      f"{clamped:.3f} m (skipped tall-stack min)")
+        else:
+            clamped = max(lo, min(hi, h))
+            if abs(clamped - h) > 0.001:
+                print(f"    [size_clamp] '{kw}': height {h:.3f}→{clamped:.3f} m")
+        return {**size_dict, "height": clamped,
+                "_max_footprint_w": max_w, "_max_footprint_d": max_d}
     return size_dict
 
 
-_SIZE_FALLBACKS: list[tuple[str, dict, str, str, str]] = [
-    # (phrase_keyword, size_m, placement_type, surface_position, facing)
-    ("computer monitor",  {"width": 0.55, "height": 0.45, "depth": 0.22}, "on_surface", "center", "toward_room"),
-    ("monitor",           {"width": 0.55, "height": 0.45, "depth": 0.22}, "on_surface", "center", "toward_room"),
-    ("laptop",            {"width": 0.35, "height": 0.02, "depth": 0.24}, "on_surface", "center", "toward_room"),
-    ("keyboard",          {"width": 0.45, "height": 0.03, "depth": 0.15}, "on_surface", "front",  "toward_room"),
-    ("computer keyboard", {"width": 0.45, "height": 0.03, "depth": 0.15}, "on_surface", "front",  "toward_room"),
-    ("desk lamp",         {"width": 0.20, "height": 0.55, "depth": 0.20}, "on_surface", "right",  "any"),
-    ("lamp",              {"width": 0.25, "height": 0.60, "depth": 0.25}, "on_surface", "right",  "any"),
-    ("floor lamp",        {"width": 0.30, "height": 1.70, "depth": 0.30}, "on_floor",   "right",  "any"),
-    ("book",              {"width": 0.24, "height": 0.06, "depth": 0.30}, "on_surface", "left",   "any"),
-    ("books",             {"width": 0.24, "height": 0.12, "depth": 0.30}, "on_surface", "left",   "any"),
-    ("pillow",            {"width": 0.50, "height": 0.50, "depth": 0.15}, "against_back", "center", "any"),
-    ("cushion",           {"width": 0.45, "height": 0.45, "depth": 0.15}, "against_back", "center", "any"),
-    ("vase",              {"width": 0.15, "height": 0.30, "depth": 0.15}, "on_surface", "center", "any"),
-    ("plant",             {"width": 0.25, "height": 0.35, "depth": 0.25}, "on_surface", "right",  "any"),
-    ("mug",               {"width": 0.10, "height": 0.12, "depth": 0.10}, "on_surface", "right",  "any"),
-    ("cup",               {"width": 0.10, "height": 0.12, "depth": 0.10}, "on_surface", "right",  "any"),
-    ("remote",            {"width": 0.05, "height": 0.02, "depth": 0.20}, "on_surface", "center", "any"),
-    ("tray",              {"width": 0.40, "height": 0.05, "depth": 0.30}, "on_surface", "center", "any"),
-]
+def _instance_blob_count(mask, other_masks=(), min_area_frac: float = 0.10,
+                         min_instance_frac: float = 0.30, bridge_px: int = 2,
+                         max_components: int = 4) -> int:
+    """How many separate instances a SAM mask's blobs suggest.
+
+    A segment can capture several piles side by side (two book stacks), and
+    its blobs then count them.  But a single object is also split into blobs
+    when something in front of it cuts across (a vase neck crossing another
+    vase).  So: blobs that another detected object's mask (slightly dilated)
+    joins up are one object, and a group much smaller than the largest
+    (< min_instance_frac of its area) is a fragment, not another copy.
+    Blobs under min_area_frac of the largest are noise.  Pure function of the
+    boolean masks (all the same shape)."""
+    import cv2
+    m = np.asarray(mask, dtype=bool)
+    if not m.any():
+        return 1
+    n_lab, lab, stats, _ = cv2.connectedComponentsWithStats(m.astype(np.uint8), connectivity=8)
+    if n_lab <= 2:
+        return 1
+    areas = stats[1:, cv2.CC_STAT_AREA].astype(float)
+    keep = [i + 1 for i, a in enumerate(areas) if a >= areas.max() * min_area_frac]
+    if len(keep) <= 1:
+        return 1
+    occ = np.zeros_like(m)
+    for o in other_masks or ():
+        o = np.asarray(o, dtype=bool)
+        if o.shape == m.shape:
+            occ |= o
+    if occ.any() and bridge_px > 0:
+        k = 2 * int(bridge_px) + 1
+        occ = cv2.dilate(occ.astype(np.uint8), np.ones((k, k), np.uint8)) > 0
+    # group the blobs that the occluders connect
+    _, glab = cv2.connectedComponents((m | occ).astype(np.uint8), connectivity=8)
+    group_area: dict[int, float] = {}
+    for i in keep:
+        ys, xs = np.nonzero(lab == i)
+        g = int(glab[ys[0], xs[0]])
+        group_area[g] = group_area.get(g, 0.0) + float(areas[i - 1])
+    big = max(group_area.values())
+    n = sum(1 for a in group_area.values() if a >= big * min_instance_frac)
+    return max(1, min(max_components, n))
 
 
 def _count_mask_components(mask_path: "Path | None",
                            min_area_frac: float = 0.10,
-                           max_components: int = 4) -> int:
-    """Count distinct connected-component blobs in a SAM mask.
-
-    Used to detect when a single segment captured multiple physical instances
-    side-by-side (e.g. two book piles) — in which case the silhouette area
-    over-reports a single instance's size by ~N×.  Components smaller than
-    `min_area_frac` of the largest are treated as noise and ignored.
-
-    Returns 1 if the mask is missing, unreadable, or only one significant blob.
-    """
+                           max_components: int = 4,
+                           other_mask_paths=()) -> int:
+    """Instance count from the blobs of the SAM mask at `mask_path` (see
+    _instance_blob_count).  `other_mask_paths` are the masks of the other
+    detected objects, which may cut across this one.  Returns 1 if the mask is
+    missing or unreadable."""
     if mask_path is None or not Path(mask_path).exists():
         return 1
     try:
-        import cv2
-        import numpy as _np
-        arr = _np.array(Image.open(str(mask_path)).convert("RGBA"))
-        m = (arr[..., 3] > 0).astype(_np.uint8)
-        if m.sum() == 0:
-            return 1
-        n_labels, _labels, stats, _ = cv2.connectedComponentsWithStats(m, connectivity=8)
-        # stats[0] is the background row → drop it
-        if n_labels <= 2:
-            return 1
-        areas = stats[1:, cv2.CC_STAT_AREA].astype(float)
-        if areas.size == 0:
-            return 1
-        thresh = float(areas.max()) * float(min_area_frac)
-        n = int((areas >= thresh).sum())
-        return max(1, min(max_components, n))
+        def _load(pth):
+            a = np.array(Image.open(str(pth)).convert("RGBA"))
+            return a[..., 3] > 0
+        m = _load(mask_path)
+        others = []
+        for op in other_mask_paths or ():
+            try:
+                if op is not None and Path(op).exists() and Path(op) != Path(mask_path):
+                    others.append(_load(op))
+            except Exception:
+                pass
+        return _instance_blob_count(m, others, min_area_frac=min_area_frac,
+                                    max_components=max_components)
     except Exception:
         return 1
 
 
+def _reconcile_instance_count(vlm_count: "int | None", blob_count: int) -> int:
+    """Copies to place.  The VLM looked at the object and counted it; the mask
+    blobs only say the mask is split, which occlusion also does, so they never
+    override an answer.  Blobs decide only when the VLM gave none."""
+    if vlm_count is not None:
+        return max(1, int(vlm_count))
+    return max(1, int(blob_count))
+
+
 def _size_fallback(phrase: str) -> dict:
-    """Return a fallback placement spec based on keyword matching."""
-    pl = phrase.lower()
-    for keyword, size_m, ptype, side, facing in _SIZE_FALLBACKS:
-        if keyword in pl:
-            return {
-                "size_m": size_m,
-                "placement_type": ptype,
-                "surface_position": side,
-                "depth_position": "middle",
-                "facing": facing,
-            }
+    """Return a fallback placement spec from the object's traits / typical size."""
+    sz = typical_size_m(phrase)
+    if sz:
+        if trait(phrase, "soft_textile"):
+            ptype = "against_back"
+        elif trait(phrase, "floor_furniture"):
+            ptype = "on_floor"
+        else:
+            ptype = "on_surface"
+        return {
+            "size_m": {"width": sz[0], "height": sz[2], "depth": sz[1]},
+            "placement_type": ptype,
+            "surface_position": "center",
+            "depth_position": "middle",
+            "facing": "toward_room" if any_trait(phrase, "screen", "framed_art") else "any",
+        }
     return {
         "size_m": {"width": 0.25, "height": 0.25, "depth": 0.25},
         "placement_type": "on_surface",
@@ -213,16 +219,27 @@ _BACK_REST_FRAC = 0.12  # low-poly sofa GLBs typically have thin back cushions
 # Width of sofa arm rest (excluded from pillow placement zone)
 _ARM_REST_WIDTH = 0.13
 
-_SEATING_TYPES = {"sofa", "couch", "loveseat", "chair", "armchair", "stool"}
+def _is_seating(furn_type: str) -> bool:
+    return trait(furn_type, "seating")
 
-# Keywords in phrase that imply against_back → must land on seating furniture
-# Phrases for soft items that belong ON SEATING (sofa/chair), not on tables.
+
+# Soft textiles (pillows, throws) belong ON SEATING, not on tables.
 # Drives both `prefer_seating` (geo_check won't force them onto a table) and
 # `_vfy_is_ab` (the verify pass won't block a correction back onto seating).
-# Blankets / throws are draped over a sofa, so they must be treated like pillows
-# here — otherwise an "on_surface" blanket gets pushed onto the nearest coffee
-# table and the correction back to the sofa is blocked.
-_AGAINST_BACK_PHRASES = {"pillow", "cushion", "blanket", "throw"}
+def _is_soft_textile(phrase: str) -> bool:
+    return trait(phrase, "soft_textile")
+
+
+def _is_non_surface(furn_type: str) -> bool:
+    """Furniture that cannot host on_surface decorations (lamps, plants, statues)."""
+    return trait(furn_type, "light_source") or (
+        trait(furn_type, "no_clear_front") and not trait(furn_type, "holds_items")
+        and not trait(furn_type, "table"))
+
+
+def _omni_facing(phrase: str) -> bool:
+    """No meaningful front to orient."""
+    return any_trait(phrase, "no_clear_front", "soft_textile")
 
 
 # ── De-tilt helpers (adapted from place_furniture) ────────────────────────────
@@ -357,7 +374,8 @@ def _get_furn_scene_mesh(out_dir: Path):
 
 
 def _actual_surface_height(out_dir: Path, x: float, z: float,
-                            nom_y: float, search_radius: float = 0.15) -> float:
+                            nom_y: float, search_radius: float = 0.15,
+                            furn: "dict | None" = None) -> float:
     """Raycast downward against furniture GLB to find actual surface height at (x,z).
 
     Casts from nom_y+0.5 downward and returns the topmost real surface at or
@@ -368,6 +386,11 @@ def _actual_surface_height(out_dir: Path, x: float, z: float,
     `_bed_mattress_height` works around for beds), which would push nom_y above
     the real surface so a symmetric window rejects the genuine hit and the
     object hovers.  Falls back to nom_y if no surface is found.
+
+    With `furn` (the piece the item stands on) the ray is cast against that
+    piece's own mesh first, so a neighbouring piece's shelf cannot be picked
+    and a hit inside a lidless body is lifted to the piece's top (see
+    `_support_surface_height`); the scene-wide cast stays as the fallback.
     """
     # Ablation wo_placement_order: place decorations WITHOUT any connection to the
     # supporting furniture — drop each one to the floor at its back-projected XZ
@@ -375,6 +398,16 @@ def _actual_surface_height(out_dir: Path, x: float, z: float,
     if __import__("os").environ.get("SCENEWEAVE_ABLATE_NO_DECO_ANCHOR") == "1":
         print(f"    [surface] ABLATION no-deco-anchor → floor (was nom={nom_y:.3f})")
         return 0.0
+    if furn is not None:
+        try:
+            _sy = _support_surface_height(out_dir, furn, x, z, nom_y, search_radius)
+        except Exception as e:
+            print(f"    [surface] support raycast failed: {e}")
+            _sy = None
+        if _sy is not None:
+            print(f"    [surface] raycast hit y={_sy:.3f} on support [{furn.get('index')}]  "
+                  f"(nom={nom_y:.3f}  Δ={_sy-nom_y:+.3f}m)")
+            return float(_sy)
     mesh = _get_furn_scene_mesh(out_dir)
     if mesh is None:
         return nom_y
@@ -463,6 +496,370 @@ def _bed_mattress_height(out_dir: Path, furn: dict) -> float | None:
     except Exception as e:
         print(f"    [bed_surface] failed: {e}")
         return None
+
+
+# ── The supporting piece's own mesh ───────────────────────────────────────────
+#
+# A decoration "on" a furniture piece rests on that piece's top.  Casting rays
+# against the whole furniture scene let two things go wrong: a ray through a
+# reconstructed mesh with no lid (Hunyuan often closes a cabinet's sides but
+# not its top) landed on the shelf INSIDE the cabinet, and a ray over two
+# overlapping pieces landed on the other piece.  These helpers find the
+# support's own geometry and the height of its top.
+
+_SCENE_PARTS_CACHE: dict[str, "list | None"] = {}
+_SUPPORT_CACHE: dict[tuple, dict] = {}
+
+# Smallest upward-facing top a support needs before an item can stand on it:
+# about 20 × 20 cm, the footprint of a small vase or a stack of books.
+_MIN_TOP_AREA_M2 = 0.04
+# Traits that already say "small items are put on top of this".
+_SUPPORT_TRAITS = ("holds_items", "table", "open_shelving", "storage_box", "bed")
+
+
+def _scene_parts(out_dir: Path) -> "list | None":
+    """The furniture scene as separate world-space meshes (one per object)."""
+    key = str(out_dir)
+    if key in _SCENE_PARTS_CACHE:
+        return _SCENE_PARTS_CACHE[key]
+    parts = None
+    try:
+        import trimesh
+        glb = Path(out_dir) / "furniture" / "scene_with_furniture.glb"
+        if glb.exists():
+            scene = trimesh.load(str(glb), force="scene")
+            meshes = scene.dump() if isinstance(scene, trimesh.Scene) else [scene]
+            # room shells (floor, walls, ceiling) are a couple of triangles
+            parts = [m for m in meshes if len(getattr(m, "faces", ())) > 12]
+    except Exception as e:
+        print(f"  [support] could not split the furniture scene: {e}")
+        parts = None
+    _SCENE_PARTS_CACHE[key] = parts
+    return parts
+
+
+def _furn_world_aabb(furn: dict) -> "tuple[np.ndarray, np.ndarray] | None":
+    """World axis-aligned box of a placed furniture piece from its metadata."""
+    try:
+        pos = np.asarray(furn["position_m"], dtype=np.float64)
+        sm = furn["size_m"]
+        w, d = float(sm["width_m"]), float(sm["depth_m"])
+        h = float(furn.get("eff_h", sm.get("height_m", 0.5)))
+    except Exception:
+        return None
+    R = _rot_matrix(furn)
+    half = np.abs(R[[0, 2]][:, [0, 2]]) @ np.array([w / 2.0, d / 2.0])
+    lo = np.array([pos[0] - half[0], pos[1], pos[2] - half[1]])
+    hi = np.array([pos[0] + half[0], pos[1] + h, pos[2] + half[1]])
+    return lo, hi
+
+
+def _box_iou(lo_a, hi_a, lo_b, hi_b) -> float:
+    inter = np.clip(np.minimum(hi_a, hi_b) - np.maximum(lo_a, lo_b), 0.0, None).prod()
+    va = np.clip(hi_a - lo_a, 0.0, None).prod()
+    vb = np.clip(hi_b - lo_b, 0.0, None).prod()
+    u = va + vb - inter
+    return float(inter / u) if u > 1e-12 else 0.0
+
+
+def _match_support_part(parts: list, furn: dict, min_iou: float = 0.3):
+    """The mesh among `parts` whose bounds best match the piece's metadata box."""
+    box = _furn_world_aabb(furn)
+    if box is None or not parts:
+        return None
+    lo, hi = box
+    best, best_iou = None, 0.0
+    for m in parts:
+        try:
+            b = np.asarray(m.bounds, dtype=np.float64)
+        except Exception:
+            continue
+        iou = _box_iou(lo, hi, b[0], b[1])
+        if iou > best_iou:
+            best, best_iou = m, iou
+    return best if best_iou >= min_iou else None
+
+
+def _support_key(out_dir, furn: dict) -> tuple:
+    pos = tuple(np.round(np.asarray(furn.get("position_m", (0, 0, 0)), float), 3))
+    return (str(out_dir), int(furn.get("index", -1)), pos)
+
+
+def _support_mesh(out_dir: Path, furn: dict):
+    """The supporting piece's own mesh from the furniture scene, or None."""
+    if out_dir is None or not furn:
+        return None
+    key = _support_key(out_dir, furn)
+    hit = _SUPPORT_CACHE.get(key)
+    if hit is not None and "mesh" in hit:
+        return hit["mesh"]
+    mesh = _match_support_part(_scene_parts(out_dir) or [], furn)
+    _SUPPORT_CACHE.setdefault(key, {})["mesh"] = mesh
+    return mesh
+
+
+def _topmost_hits(mesh, xs: np.ndarray, zs: np.ndarray, y_from: float) -> np.ndarray:
+    """Height of the first surface met by a downward ray at each (x, z); NaN = miss."""
+    origins = np.column_stack([xs, np.full(len(xs), y_from), zs]).astype(np.float64)
+    dirs = np.tile([0.0, -1.0, 0.0], (len(origins), 1))
+    out = np.full(len(origins), np.nan)
+    try:
+        locs, ray_idx, _ = mesh.ray.intersects_location(
+            ray_origins=origins, ray_directions=dirs, multiple_hits=True)
+    except Exception:
+        return out
+    for i, ri in enumerate(ray_idx):
+        y = float(locs[i, 1])
+        if np.isnan(out[ri]) or y > out[ri]:
+            out[ri] = y
+    return out
+
+
+def _top_level_from_hits(top_hits: np.ndarray) -> "float | None":
+    """Height of a piece's top from the topmost hits over its footprint.
+
+    The upper band (within 15 % of the highest hit) is the top or, on a mesh
+    with no lid, its rim; its upper quartile is where an item on top stands.
+    Hits far below are shelves or a floor seen through the open top."""
+    t = np.asarray(top_hits, dtype=np.float64)
+    t = t[np.isfinite(t)]
+    if t.size == 0:
+        return None
+    hmax = float(t.max())
+    band = t[t >= 0.85 * hmax]
+    return float(np.percentile(band, 75)) if band.size else hmax
+
+
+def _support_profile(out_dir: Path, furn: dict) -> "dict | None":
+    """Top height and upward-facing top area of the support's own mesh."""
+    mesh = _support_mesh(out_dir, furn)
+    if mesh is None:
+        return None
+    key = _support_key(out_dir, furn)
+    cached = _SUPPORT_CACHE.get(key, {})
+    if "profile" in cached:
+        return cached["profile"]
+    prof = None
+    try:
+        b = np.asarray(mesh.bounds, dtype=np.float64)
+        H = float(b[1, 1])
+        w, d = float(furn["size_m"]["width_m"]), float(furn["size_m"]["depth_m"])
+        # Sample right out to the mesh's own edges: on a lidless body the only
+        # top-level geometry is the thin rim of its walls.
+        ins = 0.01 * (b[1] - b[0])
+        gx, gz = np.meshgrid(np.linspace(b[0, 0] + ins[0], b[1, 0] - ins[0], 25),
+                             np.linspace(b[0, 2] + ins[2], b[1, 2] - ins[2], 25))
+        hits = _topmost_hits(mesh, gx.ravel(), gz.ravel(), H + 0.5)
+        top = _top_level_from_hits(hits)
+        n = np.asarray(mesh.face_normals)
+        cy = np.asarray(mesh.triangles_center)[:, 1]
+        base_y = float(b[0, 1])
+        up = (n[:, 1] > 0.9) & (cy > base_y + 0.35 * (H - base_y))
+        prof = {"top_y": top, "top_area_m2": float(np.asarray(mesh.area_faces)[up].sum()),
+                "footprint_m2": w * d}
+    except Exception as e:
+        print(f"  [support] profile failed for [{furn.get('index')}]: {e}")
+    _SUPPORT_CACHE.setdefault(key, {})["profile"] = prof
+    return prof
+
+
+def _blocked_toward(mesh, origin, direction, max_dist: float) -> bool:
+    """True when a horizontal ray from `origin` meets `mesh` within max_dist."""
+    try:
+        locs, _, _ = mesh.ray.intersects_location(
+            ray_origins=np.asarray([origin], dtype=np.float64),
+            ray_directions=np.asarray([direction], dtype=np.float64),
+            multiple_hits=False)
+    except Exception:
+        return False
+    if len(locs) == 0:
+        return False
+    return float(np.linalg.norm(locs[0] - np.asarray(origin, dtype=np.float64))) <= max_dist
+
+
+def _inside_support_cavity(mesh, furn: dict, x: float, z: float,
+                           y_hit: float, top_y: float) -> bool:
+    """Is (x, y_hit, z) a surface INSIDE the piece rather than one open to view?
+
+    A hit well below the top is the real place to stand only if it is open
+    toward the room (a desk under a raised hutch).  When the piece's own front
+    and at least one side rise between that hit and the top, the hit is a
+    shelf or floor inside the body — what a lidless reconstructed cabinet or a
+    tub basin shows a downward ray — and an item there would be hidden inside
+    it, not standing on it."""
+    R = _rot_matrix(furn)
+    lf = np.asarray(furn.get("_local_front") or [0.0, 0.0, 1.0], dtype=np.float64)
+    front = R @ lf
+    front[1] = 0.0
+    if float(np.linalg.norm(front)) < 1e-6:
+        return False
+    front /= np.linalg.norm(front)
+    right = np.array([front[2], 0.0, -front[0]])
+    sm = furn.get("size_m", {})
+    reach = float(np.hypot(float(sm.get("width_m", 1.0)), float(sm.get("depth_m", 1.0))))
+    o = np.array([x, 0.5 * (y_hit + top_y), z])
+    if not _blocked_toward(mesh, o, front, reach):
+        return False
+    return (_blocked_toward(mesh, o, right, reach)
+            or _blocked_toward(mesh, o, -right, reach))
+
+
+def _below_top_tolerance(furn: dict, top_y: float) -> float:
+    """How far below a piece's top a hit may be and still count as the top:
+    6 cm, or 15 % of the piece's height (uneven reconstructed tops)."""
+    base = float(furn.get("position_m", [0, 0, 0])[1])
+    return max(0.06, 0.15 * max(float(top_y) - base, 0.0))
+
+
+def _support_surface_height(out_dir: Path, furn: dict, x: float, z: float,
+                            nom_y: float, search_radius: float = 0.15) -> "float | None":
+    """Height an item at (x, z) stands at on `furn`, from the support's own mesh.
+
+    None when the support mesh is unknown or the point is off its top, so the
+    caller keeps its old scene-wide raycast."""
+    mesh = _support_mesh(out_dir, furn)
+    if mesh is None:
+        return None
+    b = np.asarray(mesh.bounds, dtype=np.float64)
+    hit = float(_topmost_hits(mesh, np.array([x]), np.array([z]), float(b[1, 1]) + 0.5)[0])
+    prof = _support_profile(out_dir, furn) or {}
+    top_y = prof.get("top_y")
+    ftype = furn.get("type", "")
+    # Shelving holds items on every shelf and a bed has its own mattress rule:
+    # a lower hit there is a real place to stand.
+    exempt = any_trait(ftype, "open_shelving", "bed")
+    if top_y is not None and not exempt:
+        top_y = min(float(top_y), nom_y + search_radius)
+        tol = _below_top_tolerance(furn, top_y)
+        if not np.isfinite(hit):
+            return None
+        if top_y - hit > tol and _inside_support_cavity(mesh, furn, x, z, hit, top_y):
+            print(f"    [surface] support [{furn.get('index')}] {ftype}: hit y={hit:.3f} is "
+                  f"inside the piece (its front and side rise to its top) — "
+                  f"standing on its top y={top_y:.3f}")
+            return top_y
+    if np.isfinite(hit) and 0.10 < hit <= nom_y + search_radius:
+        return hit
+    return None
+
+
+def _top_area_ok(prof: "dict | None") -> "bool | None":
+    if not prof:
+        return None
+    return prof["top_area_m2"] >= max(_MIN_TOP_AREA_M2, 0.10 * prof.get("footprint_m2", 0.0))
+
+
+def _seat_offers_top(furn_type: str) -> bool:
+    """A seat that also serves as a small table: a stool, ottoman or bench
+    commonly has things set on its flat top, unlike a chair or sofa seat."""
+    return any_trait(furn_type, "holds_items", "backless_seat")
+
+
+def _plausible_support(furn: "dict | None", out_dir: "Path | None" = None) -> bool:
+    """Can a small decoration physically rest on this piece?
+
+    Traits decide first; a piece no trait vouches for (a tub filler, a towel
+    stand, a bathtub) needs an upward-facing top on its own mesh.  With no
+    mesh to check, the old permissive rule stands."""
+    if not furn:
+        return False
+    ftype = furn.get("type", "")
+    if _is_non_surface(ftype):
+        return False
+    if any_trait(ftype, *_SUPPORT_TRAITS):
+        return True
+    if _is_seating(ftype):
+        return _seat_offers_top(ftype)
+    ok = _top_area_ok(_support_profile(out_dir, furn)) if out_dir is not None else None
+    return True if ok is None else ok
+
+
+def _penetrates_support(out_dir: Path, furn: dict, base_pos, half_w: float,
+                        half_d: float, height: float) -> bool:
+    """Would an item with its base at base_pos have part of the support above
+    its base inside its footprint (i.e. be pushed into the piece)?"""
+    mesh = _support_mesh(out_dir, furn)
+    if mesh is None:
+        return False
+    p = np.asarray(base_pos, dtype=np.float64)
+    R = _rot_matrix(furn)
+    ax, az = R[:, 0].copy(), R[:, 2].copy()
+    ax[1] = az[1] = 0.0
+    pts = [p] + [p + sa * 0.7 * half_w * ax + sb * 0.7 * half_d * az
+                 for sa in (-1, 1) for sb in (-1, 1)]
+    origins = np.array([[q[0], q[1] + 0.01, q[2]] for q in pts], dtype=np.float64)
+    dirs = np.tile([0.0, 1.0, 0.0], (len(origins), 1))
+    try:
+        locs, ray_idx, _ = mesh.ray.intersects_location(
+            ray_origins=origins, ray_directions=dirs, multiple_hits=False)
+    except Exception:
+        return False
+    for i, ri in enumerate(ray_idx):
+        # bumps of an uneven reconstructed top (a few cm) are not "inside"
+        gap = float(locs[i, 1]) - float(origins[ri, 1])
+        if 0.03 < gap < 0.9 * float(height):
+            return True
+    # A lidless body has nothing above the item to hit, so also ask whether the
+    # base sits below the piece's top inside its walls.
+    if any_trait(furn.get("type", ""), "open_shelving", "bed"):
+        return False
+    prof = _support_profile(out_dir, furn) or {}
+    top_y = prof.get("top_y")
+    if top_y is None:
+        return False
+    tol = _below_top_tolerance(furn, float(top_y))
+    return (float(top_y) - float(p[1]) > tol
+            and _inside_support_cavity(mesh, furn, float(p[0]), float(p[2]), float(p[1]), float(top_y)))
+
+
+def _furn_box_corners(f: dict) -> "np.ndarray | None":
+    """The eight world corners of a placed piece's box (base to eff_h)."""
+    try:
+        pos = np.asarray(f["position_m"], dtype=np.float64)
+        sm = f["size_m"]
+        w, d = float(sm["width_m"]), float(sm["depth_m"])
+        h = float(f.get("eff_h", sm.get("height_m", 0.5)))
+    except Exception:
+        return None
+    R = _rot_matrix(f)
+    return np.array([pos + R @ np.array([a * w / 2.0, 0.0, c * d / 2.0]) + np.array([0.0, y, 0.0])
+                     for a in (-1, 1) for c in (-1, 1) for y in (0.0, h)])
+
+
+def _projected_rect(points, proj) -> "tuple[float, float, float, float] | None":
+    """2-D bounds of the points that `proj` puts in front of the camera.
+    proj(p) -> (px, py, depth)."""
+    xs, ys = [], []
+    for p in (points if points is not None else []):
+        px, py, zc = proj(np.asarray(p, dtype=np.float64))
+        if zc > 0.01:
+            xs.append(float(px)); ys.append(float(py))
+    if not xs:
+        return None
+    return min(xs), min(ys), max(xs), max(ys)
+
+
+def _point_rect_d2(px: float, py: float, rect) -> float:
+    """Squared pixel distance from a point to a rectangle (0 inside)."""
+    if rect is None:
+        return float("inf")
+    x0, y0, x1, y1 = rect
+    dx = max(x0 - px, 0.0, px - x1)
+    dy = max(y0 - py, 0.0, py - y1)
+    return float(dx * dx + dy * dy)
+
+
+def _correction_is_far_fetched(d_new_box: float, d_cur_box: float,
+                               img_w: float, ratio: float = 5.0) -> bool:
+    """Should a cross-type support correction be refused as a misread?
+
+    Compares how far the item's photo centre is from each piece's projected
+    BOX, not from the centre of its top: an item low in a tall bookcase is far
+    from the bookcase's top centre but inside its outline.  A correction is
+    far-fetched only when the item lies well outside the new piece's outline
+    and much closer to the current one (slack: 2 % of the image width)."""
+    slack2 = (0.02 * float(img_w)) ** 2
+    return d_new_box > slack2 and d_new_box > ratio * max(d_cur_box, slack2)
 
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
@@ -626,16 +1023,43 @@ Image 2: the reference photo showing the correct placement.
 Check whether "{phrase}" in Image 1 is visually overlapping or colliding with
 the sofa's arm rest (the raised padded side panels).
 
-If there is an arm-rest collision, which direction should the pillow move
-(toward the sofa CENTER) to resolve it?
+If there is an arm-rest collision, which way must the pillow MOVE (toward the
+sofa CENTRE, away from the arm rest it hits) to resolve it?
 
 Return ONLY valid JSON, no markdown:
   {{"overlap": false, "reasoning": "..."}}
-  {{"overlap": true, "direction": "left" | "right", "shift_m": 0.10, "reasoning": "..."}}
+  {{"overlap": true, "move": "left" | "right", "shift_m": 0.10, "reasoning": "..."}}
 
-direction "left"/"right" is from the camera's perspective looking at the sofa.
+"move" is the direction the pillow should TRAVEL, as seen in Image 1 (the
+camera's left / right): a pillow stuck in the arm rest on the right of the
+image moves "left".
 shift_m is the suggested move in metres (0.05–0.25).
 """
+
+
+def _arm_rest_move_sign(result: "dict | None") -> float:
+    """+1 to move the pillow toward image-right, -1 toward image-left, 0 if the
+    answer names no usable direction.  The prompt asks for the direction of
+    TRAVEL; older answers used the key "direction" with the same meaning."""
+    if not result:
+        return 0.0
+    d = str(result.get("move", result.get("direction", ""))).strip().lower()
+    return {"right": 1.0, "left": -1.0}.get(d, 0.0)
+
+
+def _image_right_horizontal(camera: dict) -> np.ndarray:
+    """Horizontal world direction that appears as image-RIGHT for `camera`.
+
+    Same convention as the renderer's projection (_camera_axes /
+    _project_vertex): right = forward x up, and pixel x grows along it."""
+    p0 = np.asarray(camera["position_m"], dtype=np.float64)
+    f = np.asarray(camera["look_at_m"], dtype=np.float64) - p0
+    f[1] = 0.0
+    n = float(np.linalg.norm(f))
+    if n < 1e-9:
+        return np.array([1.0, 0.0, 0.0])
+    r = np.cross(f / n, np.array([0.0, 1.0, 0.0]))
+    return r / max(float(np.linalg.norm(r)), 1e-9)
 
 _REORDER_PROMPT = """\
 You are an interior design expert reviewing {n} pillows/cushions placed on a sofa.
@@ -1040,16 +1464,19 @@ the reference image more closely.
 
 Image 1 (reference): a crop of the "{phrase}" from the original room photo.
 Image 2 (candidates): a horizontal panel with TWO renders side-by-side.
-  A (left)  — first candidate
-  B (right) — second candidate
+  A (left)  — the CURRENT orientation
+  B (right) — the same object turned 90° to a new orientation
 
 Look at distinctive directional features (lamp head/arm direction, book
 spine orientation, monitor screen direction, chair backrest).  Pick the
 panel where those features point in the SAME direction as the reference.
+Answer "same" when the two renders show no difference you can judge (the
+object is too small or symmetric, or both match equally): the current
+orientation is then kept.
 
 Return ONLY valid JSON, no markdown:
 {{
-  "best": "A" or "B",
+  "best": "A" or "B" or "same",
   "reasoning": "one sentence: which directional feature matches"
 }}
 """
@@ -1063,11 +1490,17 @@ def _vlm_compare_two_renders(
 ) -> "str | None":
     """Pairwise VLM comparison: which render is closer to the reference?
 
-    Returns 'A' or 'B' (winner), or None on parse failure.  Side-by-side
+    ``render_a`` is the current state and ``render_b`` the candidate.  Returns
+    'A' or 'B' (winner), 'same' (no judgeable difference, so keep A), or None
+    on parse failure.  Renders that are identical, or nearly, return 'same'
+    without a VLM call: a tie must never move the object.  Side-by-side
     pairwise judgments are more reliable for VLMs than 4-way tournaments
     or single-view "is this correct?" checks — fewer simultaneous panels
     to disambiguate.
     """
+    if _renders_look_same(render_a, render_b):
+        print("    [compare] renders identical — keeping the current state")
+        return "same"
     # Build A|B horizontal panel.
     _PANEL_PX = 512
     from PIL import Image as _PI, ImageDraw as _PD, ImageFont as _PF
@@ -1096,10 +1529,26 @@ def _vlm_compare_two_renders(
         return None
     pick = str(result.get("best", "")).upper().strip()
     reason = result.get("reasoning", "")
+    if pick in ("SAME", "TIE", "EQUAL", "NEITHER"):
+        print(f"    [compare] no judgeable difference  ({reason})")
+        return "same"
     if pick not in ("A", "B"):
         return None
     print(f"    [compare] {pick} wins  ({reason})")
     return pick
+
+
+def _renders_look_same(a: "Image.Image", b: "Image.Image",
+                       tol: float = 1.0) -> bool:
+    """True when two renders differ by at most ``tol`` grey levels on average
+    (compared at 256 px): the change between them is too small to judge."""
+    import numpy as _np
+    try:
+        _a = _np.asarray(a.convert("L").resize((256, 256)), dtype=_np.float32)
+        _b = _np.asarray(b.convert("L").resize((256, 256)), dtype=_np.float32)
+    except Exception:
+        return False
+    return float(_np.abs(_a - _b).mean()) <= tol
 
 
 _COUNT_INSTANCES_PROMPT = """\
@@ -1126,10 +1575,11 @@ count > 1 when the separate piles/stacks/copies are DISTINCTLY visible.
 def _vlm_count_instances(
     ref_crop: "Image.Image",
     phrase: str,
-) -> int:
+    on_failure: "int | None" = 1,
+) -> "int | None":
     """Ask the VLM how many distinct piles / stacks / instances of {phrase}
-    are visible in the reference crop.  Returns 1 on failure or if the VLM
-    isn't confident about a multi-pile interpretation.
+    are visible in the reference crop.  Returns `on_failure` (default 1) when
+    there is no usable answer.
     """
     content: list[dict] = [
         {"type": "text",
@@ -1139,15 +1589,35 @@ def _vlm_count_instances(
     ]
     result = _vlm_call_json(content, max_tokens=200)
     if result is None:
-        return 1
+        return on_failure
     try:
         n = int(result.get("count", 1))
     except Exception:
-        return 1
+        return on_failure
     n = max(1, min(4, n))
     reason = result.get("reasoning", "")
     print(f"    [count_instances] {phrase}: count={n}. {reason}")
     return n
+
+
+def _clamp_box_px(box_px, W: int, H: int, scale: float = 1.0) -> "tuple[int, int, int, int]":
+    """Scale a pixel box and make it drawable on a W×H image: corners sorted,
+    both corners clamped inside the image.
+
+    PIL's crop/rectangle refuse a box whose right edge is left of its left edge.
+    Clamping only the far corner (the old code) produced exactly that whenever
+    the box was scaled by the wrong factor or lay partly outside the image (a
+    box at x0=1071 on a 1024-wide photo became x0=1071, x1=1023), and the crash
+    threw away the whole VLM step that needed the picture."""
+    x1, y1, x2, y2 = [float(v) * float(scale) for v in list(box_px)[:4]]
+    x1, x2 = sorted((x1, x2))
+    y1, y2 = sorted((y1, y2))
+    W1, H1 = max(int(W) - 1, 0), max(int(H) - 1, 0)
+    x1 = int(round(min(max(x1, 0.0), W1)))
+    x2 = int(round(min(max(x2, 0.0), W1)))
+    y1 = int(round(min(max(y1, 0.0), H1)))
+    y2 = int(round(min(max(y2, 0.0), H1)))
+    return x1, y1, x2, y2
 
 
 def _overlay_mask_on_ref(
@@ -1187,9 +1657,7 @@ def _overlay_mask_on_ref(
 
     if not loaded_mask and box_px is not None:
         # Fallback: draw scaled bbox
-        x1, y1, x2, y2 = [int(v * scale) for v in box_px]
-        x1, x2 = max(0, x1), min(ref_w - 1, x2)
-        y1, y2 = max(0, y1), min(ref_h - 1, y2)
+        x1, y1, x2, y2 = _clamp_box_px(box_px, ref_w, ref_h, scale)
         ov = Image.new("RGBA", base.size, (0, 0, 0, 0))
         draw = ImageDraw.Draw(ov)
         draw.rectangle([x1, y1, x2, y2], fill=(255, 0, 0, 80), outline=(255, 0, 0, 255))
@@ -1208,11 +1676,8 @@ def _highlight_bbox(
     scale: if scene_img was downsampled, multiply box_px coords by this factor.
     """
     from PIL import ImageDraw
-    x1, y1, x2, y2 = [int(v * scale) for v in box_px]
-    # Clamp to image bounds
     W, H = scene_img.size
-    x1, x2 = max(0, x1), min(W - 1, x2)
-    y1, y2 = max(0, y1), min(H - 1, y2)
+    x1, y1, x2, y2 = _clamp_box_px(box_px, W, H, scale)
 
     annotated = scene_img.copy().convert("RGBA")
     overlay = Image.new("RGBA", annotated.size, (0, 0, 0, 0))
@@ -1251,7 +1716,7 @@ def _annotate_furniture_labels(
         font = ImageFont.load_default()
 
     for f in furn_list:
-        if f.get("type") in ("carpet",) or f.get("index", -1) < 0:
+        if trait(f.get("type", ""), "floor_covering") or f.get("index", -1) < 0:
             continue
         if "position_m" not in f:
             continue
@@ -1410,7 +1875,7 @@ def _vlm_select_furniture(
     Returns furniture index, -1 for floor, or None on failure.
     """
     placeable = [f for f in furn_list
-                 if f.get("type") not in ("carpet",) and f.get("index", -1) >= 0]
+                 if not trait(f.get("type", ""), "floor_covering") and f.get("index", -1) >= 0]
     furn_desc = _describe_furniture_for_vlm(placeable, camera=camera)
     furn_desc += "\n  [-1] floor (object stands directly on the floor)"
 
@@ -1428,8 +1893,8 @@ def _vlm_select_furniture(
 
     if ref_photo is not None:
         # Two-image mode: highlight on reference photo + labeled render.
-        # (box_px=None means the caller already drew the mask on ref_photo; before
-        # 12-18 that case silently fell to the render-only prompt.)
+        # (box_px=None means the caller already drew the mask on ref_photo; previously
+        # that case silently fell to the render-only prompt.)
         ref_highlighted = (_highlight_bbox(ref_photo, box_px, scale=bbox_scale)
                            if box_px is not None else ref_photo)
         content: list[dict] = [
@@ -1648,7 +2113,7 @@ def _vlm_verify_placement(
     Returns the correct furniture_index, or None on failure.
     """
     placeable = [f for f in furn_list
-                 if f.get("type") not in ("carpet",) and f.get("index", -1) >= 0]
+                 if not trait(f.get("type", ""), "floor_covering") and f.get("index", -1) >= 0]
     furn_desc = _describe_furniture_for_vlm(placeable, camera=camera)
     furn_desc += "\n  [-1] floor"
 
@@ -2014,26 +2479,26 @@ def _place_on_surface(
         # mattress.  Override nom_y to the mattress plateau so the down-cast
         # below filters the headboard out of its ±search_radius window.
         _ftype_lower = (furn or {}).get("type", "").lower()
-        if _ftype_lower in {"bed", "single_bed", "double_bed", "bunk_bed"}:
+        if trait(_ftype_lower, "bed"):
             _mattress_y = _bed_mattress_height(out_dir, furn)
             if _mattress_y is not None:
                 nom_y = _mattress_y
                 world_pos[1] = _mattress_y
         hit_y = _actual_surface_height(out_dir, float(world_pos[0]), float(world_pos[2]),
-                                        nom_y)
+                                        nom_y, furn=furn)
         if hit_y == nom_y:
             center_world = _top_surface_center(furn).copy()
             center_hit = _actual_surface_height(out_dir,
                                                  float(center_world[0]),
                                                  float(center_world[2]),
-                                                 nom_y)
+                                                 nom_y, furn=furn)
             if center_hit != nom_y:
                 for _shrink in (0.75, 0.5, 0.25, 0.0):
                     _probe = _top_surface_center(furn).copy()
                     _probe += (cx_local * _shrink) * right_world
                     _probe += (cz_local * _shrink) * local_z_world
                     _try_hit = _actual_surface_height(out_dir, float(_probe[0]),
-                                                       float(_probe[2]), nom_y)
+                                                       float(_probe[2]), nom_y, furn=furn)
                     if _try_hit != nom_y:
                         cx_local *= _shrink
                         cz_local *= _shrink
@@ -2893,7 +3358,7 @@ def _vggt_relative_local(out_dir: Path, furn: dict, deco_mask_file: "str | None"
     """Where the decoration sits on its furniture IN THE PHOTO, as a fraction of the
     furniture's top, mapped onto OUR placed furniture -> local (cx, cz) metres.
 
-    12-18 (user): once we know which furniture a decoration is on, keep its relative
+    Once we know which furniture a decoration is on, keep its relative
     position on that furniture.  The older back-projection casts the photo pixel onto
     OUR furniture, so any offset in the furniture placement drags the decoration off
     (pizza box at the table edge, frames at the side table's front).  Here both the
@@ -2986,7 +3451,7 @@ def _vggt_relative_local(out_dir: Path, furn: dict, deco_mask_file: "str | None"
 
 def _vggt_deco_height(out_dir: Path, deco_mask_file: "str | None") -> "float | None":
     """Real height of a decoration from the photo's own 3D points (top - base of its
-    mask), independent of where we placed it.  12-18: the TV was grown x1.29 by the
+    mask), independent of where we placed it.  E.g. a TV was grown x1.29 by the
     silhouette fit because it sat deeper than in the photo (a farther object looks
     smaller, so the fit enlarged it to 1.49 m).  None if unavailable."""
     if os.environ.get("SCENEWEAVE_DECO_VGGT_SIZE", "1") == "0" or not deco_mask_file:
@@ -3392,7 +3857,7 @@ def _place_against_back(
                         # Stash for downstream consumers (arm_rest clamp etc.)
                         # — sofa metadata bbox is symmetric around the mesh
                         # centre, but the actual seat band can be far off
-                        # (sofa[1] in office8: seat X ∈ [-0.425, -0.011],
+                        # (e.g. a sofa with seat X ∈ [-0.425, -0.011],
                         # centred at -0.218).  Without this the arm_rest
                         # shift clamps to ±metadata/2 and pushes the pillow
                         # past the visible seat edge.
@@ -3439,11 +3904,6 @@ def _place_against_back(
 
 _RY180 = np.array([[-1, 0, 0], [0, 1, 0], [0, 0, -1]], dtype=np.float64)
 
-
-_SYMMETRIC_OBJECTS = frozenset({
-    "lamp", "desk lamp", "floor lamp", "vase", "plant", "book", "books",
-    "mug", "cup", "tray", "pillow", "cushion", "remote",
-})
 
 # Map view label → local front vector for the world-cardinal renderer.
 # We place the camera at +Z (View A), -Z (View B), +X (View C), -X (View D),
@@ -3587,7 +4047,7 @@ def _detect_decoration_front(
 
     Returns a local-space unit vector for the front direction, or None.
     """
-    if any(kw in phrase.lower() for kw in _SYMMETRIC_OBJECTS):
+    if _omni_facing(phrase):
         return None  # symmetric — no meaningful front
 
     try:
@@ -3929,10 +4389,10 @@ def run(output_dir: str | Path, first_only: bool = False, animate: bool = False,
 
     # Decoration code reads size_m["width_m"] as the extent along the furniture's LOCAL
     # X and depth_m along LOCAL Z.  Furniture placement names the long side width_m
-    # whatever axis it lies on, so for a mesh long along its local Z (the living room's
+    # whatever axis it lies on, so for a mesh long along its local Z (e.g. a
     # TV cabinet: front = local -X) every on-top clamp squeezed decorations to ±13 cm of
     # the middle of a 1.8 m cabinet, and the photo-relative position was measured
-    # across its thickness (12-18).  Re-pair them with the mesh's own local extents.
+    # across its thickness.  Re-pair them with the mesh's own local extents.
     for _f in furn_list:
         try:
             _sm = _f.get("size_m") or {}
@@ -4040,6 +4500,11 @@ def run(output_dir: str | Path, first_only: bool = False, animate: bool = False,
         segments = segments[:max_objects]
         print(f"[place_decorations] --max-objects {max_objects}: processing {len(segments)} segments")
 
+    # ask the VLM about every label's traits in one call up front
+    from object_placement.object_traits import prefetch as _traits_prefetch
+    _traits_prefetch([s.get("phrase", "") for s in segments]
+                     + [f.get("type", "") for f in furn_list])
+
     # Group by furniture_index so all objects for the same piece are placed consecutively.
     # Within each furniture group, against_back items (pillows/cushions) come first so
     # --max-objects N always processes all pillows before non-pillow items that VLM will
@@ -4049,7 +4514,7 @@ def run(output_dir: str | Path, first_only: bool = False, animate: bool = False,
         ph   = s.get("phrase", "").strip().lower()
         # 0 = against_back pillow/cushion (place first within furniture group)
         # 1 = everything else (place after, VLM may reassign to a different piece)
-        ab   = 0 if any(kw in ph for kw in ("pillow", "cushion")) else 1
+        ab   = 0 if _is_soft_textile(ph) else 1
         return (fi, ab, s.get("seg_index", 0))
 
     segments.sort(key=_presort_key)
@@ -4075,7 +4540,7 @@ def run(output_dir: str | Path, first_only: bool = False, animate: bool = False,
 
     # Load reference photo for two-image VLM select_furn
     _ref_photo: Image.Image | None = None
-    # 12-18: manhattan_reference.png is the wall-alignment line diagram (blank
+    # manhattan_reference.png is the wall-alignment line diagram (blank
     # background + box + anchors), NOT the photo, so every decoration VLM check was
     # judging against a line drawing.  Use the real input photo.
     _env_ref = os.environ.get("SCENEWEAVE_REF_IMAGE")
@@ -4176,7 +4641,7 @@ def run(output_dir: str | Path, first_only: bool = False, animate: bool = False,
                 ph = s.get("phrase", "").strip().lower()
                 fi = s.get("furniture_index", -1)
                 ft = furn_map.get(fi, {}).get("type", "").lower() if fi >= 0 else ""
-                return ft in _SEATING_TYPES and any(kw in ph for kw in ("pillow", "cushion"))
+                return _is_seating(ft) and _is_soft_textile(ph)
 
             # First pass: group pillows by (original) furniture_index so we can
             # detect duplicates per piece.
@@ -4216,18 +4681,16 @@ def run(output_dir: str | Path, first_only: bool = False, animate: bool = False,
                 # pillow originally assigned).  This avoids piling onto a second
                 # sofa that already has its own pillow (e.g. don't make sofa [6]
                 # hold 2 pillows when it already has one), and protects cases
-                # like living_room9 where every sofa already has 4 pillows
+                # where every sofa already has 4 pillows
                 # assigned — nothing would move there.
                 _occupied = set(_dedup_groups.keys())
                 _src_pos = np.array(furn_map.get(_wg_fi, {}).get("position_m", [0, 0, 0]),
                                     dtype=np.float64)
                 def _cand_key(f):
-                    # Prefer the leftmost chair-like spare (user explicitly said
-                    # the extra pillow should go to "the leftmost spare chair
-                    # with similar matching color"), else other same-type, then
+                    # Prefer a single-seat spare, else other same-type, then
                     # distance.
                     ft = f.get("type", "").lower()
-                    _is_chair_bonus = 0 if "chair" in ft else 1
+                    _is_chair_bonus = 0 if (_is_seating(ft) and not trait(ft, "multi_seat")) else 1
                     _same_type = 0 if ft == _orig_type else 1
                     d = float(np.linalg.norm(
                         np.array(f.get("position_m", [0, 0, 0]), dtype=np.float64)[[0, 2]]
@@ -4236,7 +4699,7 @@ def run(output_dir: str | Path, first_only: bool = False, animate: bool = False,
                 _other_seats = sorted(
                     [f for f in furn_list
                      if f.get("index", -2) != _wg_fi
-                     and f.get("type", "").lower() in _SEATING_TYPES
+                     and _is_seating(f.get("type", ""))
                      and "position_m" in f
                      and f.get("index", -2) not in _occupied],
                     key=_cand_key,
@@ -4253,7 +4716,7 @@ def run(output_dir: str | Path, first_only: bool = False, animate: bool = False,
                         if _bp is None:
                             continue
                         # Threshold 0.4 rather than 0.5: real-world duplicate
-                        # detections (e.g. office8 seg 4 [857..1274] and seg 2
+                        # detections (e.g. seg 4 [857..1274] and seg 2
                         # [919..1236] — nearly the same pillow under slightly
                         # different phrases) give IoU ≈ 0.49, which is clearly
                         # the same pillow but just under the 0.5 line.  Distinct
@@ -4425,11 +4888,14 @@ def run(output_dir: str | Path, first_only: bool = False, animate: bool = False,
         furn_idx = vlm_idx if vlm_idx is not None else furn_idx_orig
         if vlm_idx is None:
             print(f"    [select_furn] using segmentation assignment: {furn_idx}")
+        # -1 is the VLM's explicit answer that the item stands on the floor or
+        # ground (it saw the photo): kept, not replaced by a nearby piece.
+        _vlm_floor = (vlm_idx == -1)
 
         # Whether this item should be on seating (pillows/cushions) or a surface table.
         # Computed here so trust-original and geo_check blocks both share it.
         _pl_lower_trust = phrase.lower()
-        prefer_seating = any(kw in _pl_lower_trust for kw in _AGAINST_BACK_PHRASES)
+        prefer_seating = _is_soft_textile(_pl_lower_trust)
 
         # Trust-original rules: the original segmentation assignment is usually more
         # spatially accurate than VLM for distinguishing same-type furniture instances.
@@ -4438,20 +4904,23 @@ def run(output_dir: str | Path, first_only: bool = False, animate: bool = False,
             _orig_f_trust    = furn_map[furn_idx_orig]
             _orig_ftype_trust = _orig_f_trust.get("type", "").lower()
             _orig_is_valid_surface = (
-                _orig_ftype_trust not in _SEATING_TYPES
-                and _orig_ftype_trust not in {"plant", "floor_lamp", "floor lamp", "lamp",
-                                               "tree", "sculpture", "statue"}
+                (not _is_seating(_orig_ftype_trust) or _seat_offers_top(_orig_ftype_trust))
+                and not _is_non_surface(_orig_ftype_trust)
                 and "position_m" in _orig_f_trust
                 and "size_m"     in _orig_f_trust
                 and "eff_h"      in _orig_f_trust
             )
             if _orig_is_valid_surface:
                 _vlm_ftype_trust = furn_map.get(furn_idx, {}).get("type", "").lower() if furn_idx in furn_map else ""
-                _vlm_invalid = (
-                    furn_idx == -1  # VLM said floor
-                    or _vlm_ftype_trust in {"plant", "floor_lamp", "floor lamp", "lamp",
-                                            "tree", "sculpture", "statue"}  # non-surface type
-                    or (not prefer_seating and _vlm_ftype_trust in _SEATING_TYPES)  # seating for on_surface item
+                _vlm_invalid = not _vlm_floor and (
+                    _is_non_surface(_vlm_ftype_trust)  # non-surface type
+                    # seating for an on_surface item, unless the seat has a flat
+                    # top things are set on (a stool) — then the VLM, which saw the
+                    # photo, is believed
+                    or (not prefer_seating and _is_seating(_vlm_ftype_trust)
+                        and not _seat_offers_top(_vlm_ftype_trust))
+                    or (not prefer_seating and furn_idx in furn_map
+                        and not _plausible_support(furn_map[furn_idx], out_dir))
                 )
                 # Only trust original over VLM for same-type seating (sofas/chairs are
                 # visually similar and VLM often confuses them).  For tables/surfaces,
@@ -4461,7 +4930,7 @@ def run(output_dir: str | Path, first_only: bool = False, animate: bool = False,
                     furn_idx != furn_idx_orig
                     and furn_idx in furn_map
                     and _vlm_ftype_trust == _orig_ftype_trust
-                    and _orig_ftype_trust in _SEATING_TYPES  # only for seating confusion
+                    and _is_seating(_orig_ftype_trust)  # only for seating confusion
                 )
                 _trust_orig_final = False
                 if _vlm_invalid:
@@ -4479,7 +4948,8 @@ def run(output_dir: str | Path, first_only: bool = False, animate: bool = False,
         # to the mask centre across ALL furniture (not just VLM vs original).
         # This catches cases where both VLM and segmentation picked the wrong piece.
         # Skipped when trust-original already locked in the furniture choice.
-        if not _trust_orig_final and box_px is not None and camera is not None and _labeled_render is not None:
+        if (not _trust_orig_final and not _vlm_floor and box_px is not None
+                and camera is not None and _labeled_render is not None):
             try:
                 from object_placement.wall_mounted.wall_mounted_object_placement import (
                     _camera_axes, _project_vertex,
@@ -4509,7 +4979,7 @@ def run(output_dir: str | Path, first_only: bool = False, animate: bool = False,
 
                 # For against_back items (pillows/cushions), only rank seating furniture
                 pl_lower = phrase.lower()
-                prefer_seating = any(kw in pl_lower for kw in _AGAINST_BACK_PHRASES)
+                prefer_seating = _is_soft_textile(pl_lower)
 
                 # For against_back items, the original segmentation (GDino+SAM) is
                 # very reliable at identifying WHICH sofa/chair a pillow is on —
@@ -4522,12 +4992,12 @@ def run(output_dir: str | Path, first_only: bool = False, animate: bool = False,
                     furn_map.get(furn_idx_orig, {}).get("type", "").lower()
                     if furn_idx_orig >= 0 else ""
                 )
-                orig_is_seating = prefer_seating and (_orig_type_gc in _SEATING_TYPES)
+                orig_is_seating = prefer_seating and _is_seating(_orig_type_gc)
 
                 vlm_chose_seating = (
                     prefer_seating
                     and vlm_idx is not None
-                    and furn_map.get(vlm_idx, {}).get("type", "").lower() in _SEATING_TYPES
+                    and _is_seating(furn_map.get(vlm_idx, {}).get("type", ""))
                 )
                 if orig_is_seating:
                     # Original segmentation put this pillow on a specific seating piece.
@@ -4601,42 +5071,43 @@ def run(output_dir: str | Path, first_only: bool = False, animate: bool = False,
                     print(f"    [geo_check] pillow: VLM redirected to seating [{vlm_idx}] "
                           f"(orig was non-seating) — skipping geo override")
                 else:
-                    # Furniture types that cannot host on_surface decorations
-                    _NON_SURFACE_TYPES = {
-                        "plant", "floor_lamp", "floor lamp", "lamp", "tree",
-                        "sculpture", "statue",
-                    }
-                    # Desk-only items that should never land on seating furniture
-                    # (geo_check must not override VLM's desk choice to nearest chair)
-                    _DESK_ONLY_PHRASES = {
-                        "lamp", "desk lamp", "monitor", "computer monitor",
-                        "keyboard", "computer keyboard", "laptop", "screen",
-                        "printer", "speaker", "headphone",
-                    }
-                    _pl_is_desk_item = any(kw in pl_lower for kw in _DESK_ONLY_PHRASES)
+                    # Desk-only items (screens, lamps) that should never land on
+                    # seating furniture (geo_check must not override VLM's desk
+                    # choice to nearest chair)
+                    _pl_is_desk_item = any_trait(pl_lower, "screen", "light_source")
 
                     # Bed is not technically "seating" but a desk lamp / monitor /
                     # similar tabletop item should never be redirected onto a bed —
                     # the geometric nearest from the bbox of a nightstand-lamp will
                     # often be the bed itself (it's the largest floor footprint).
-                    _BED_TYPES = {"bed", "bunk_bed", "single_bed", "double_bed"}
+                    _photo_picks = {i for i in (vlm_idx, furn_idx_orig)
+                                    if i is not None and i >= 0}
 
                     def _is_valid_candidate(f: dict) -> bool:
                         if f.get("index", -1) < 0:
                             return False
                         ftype = f.get("type", "").lower()
-                        if prefer_seating and ftype not in _SEATING_TYPES:
+                        if prefer_seating and not _is_seating(ftype):
                             return False
                         # Desk-only items must not be redirected onto seating furniture
                         # nor onto a bed (bed is not seating but isn't a desk surface either).
-                        if _pl_is_desk_item and (ftype in _SEATING_TYPES or ftype in _BED_TYPES):
+                        if _pl_is_desk_item and (_is_seating(ftype) or trait(ftype, "bed")):
                             return False
                         # on_surface non-pillow items (books, bowl, plant…) must not
                         # land on seating furniture — they belong on tables/desks.
-                        if not prefer_seating and ftype in _SEATING_TYPES:
-                            return False
+                        # A seat with a flat top (stool, ottoman) stays a candidate
+                        # when the photo-based picks (VLM or segmentation) put the
+                        # item on it; geometry alone never moves an item onto a seat.
+                        if not prefer_seating and _is_seating(ftype):
+                            if not (_seat_offers_top(ftype)
+                                    and f.get("index") in _photo_picks):
+                                return False
                         # Never place on_surface decorations on non-surface objects
-                        if not prefer_seating and ftype in _NON_SURFACE_TYPES:
+                        if not prefer_seating and _is_non_surface(ftype):
+                            return False
+                        # Nor on a piece with nothing to stand on (a tub filler,
+                        # a towel stand): being nearest in the image is not enough.
+                        if not prefer_seating and not _plausible_support(f, out_dir):
                             return False
                         return True
 
@@ -4661,8 +5132,8 @@ def run(output_dir: str | Path, first_only: bool = False, animate: bool = False,
                         ranked = sorted(
                             [(f["index"], _proj_dist(f)) for f in furn_list
                              if f.get("index", -1) >= 0
-                             and f.get("type", "").lower() not in _NON_SURFACE_TYPES
-                             and (prefer_seating or f.get("type", "").lower() not in _SEATING_TYPES)],
+                             and not _is_non_surface(f.get("type", "").lower())
+                             and (prefer_seating or not _is_seating(f.get("type", "")))],
                             key=lambda x: x[1],
                         )
                     if not ranked:
@@ -4678,8 +5149,11 @@ def run(output_dir: str | Path, first_only: bool = False, animate: bool = False,
                     _cur_ftype_gc = furn_map.get(furn_idx, {}).get("type", "").lower() if furn_idx in furn_map else ""
                     _cur_invalid_gc = (
                         furn_idx < 0  # floor — always override with nearest valid furniture
-                        or _cur_ftype_gc in _NON_SURFACE_TYPES
-                        or (not prefer_seating and _cur_ftype_gc in _SEATING_TYPES)
+                        or _is_non_surface(_cur_ftype_gc)
+                        or (not prefer_seating and _is_seating(_cur_ftype_gc)
+                            and not _seat_offers_top(_cur_ftype_gc))
+                        or (not prefer_seating and furn_idx in furn_map
+                            and not _plausible_support(furn_map[furn_idx], out_dir))
                     )
                     if _cur_invalid_gc:
                         cur_d2 = float("inf")
@@ -4726,17 +5200,26 @@ def run(output_dir: str | Path, first_only: bool = False, animate: bool = False,
                         try:
                             if (not _cur_invalid_gc and not _same_type_override
                                     and _labeled_render is not None and _ref_photo is not None and box_px is not None):
+                                # box_px is in original-photo pixels and here it is
+                                # drawn on the PHOTO, so it needs the photo's own
+                                # scale — _bbox_scale maps to the furniture render
+                                # (1500 px wide) and pushed right-hand boxes off a
+                                # 1024-px photo.
                                 _geo_result = _vlm_select_furniture(
                                     _labeled_render, phrase, furn_list,
-                                    ref_photo=_ref_photo, box_px=box_px, bbox_scale=_bbox_scale,
+                                    ref_photo=_ref_photo, box_px=box_px,
+                                    bbox_scale=float(_ref_photo.width) / max(float(_orig_ref_w), 1.0),
                                     camera=camera,
                                 )
                                 if _geo_result is not None and _geo_result != -999:
                                     _geo_ftype = furn_map.get(_geo_result, {}).get("type", "").lower() if _geo_result >= 0 else ""
                                     _geo_invalid = (
                                         _geo_result == -1
-                                        or _geo_ftype in _NON_SURFACE_TYPES
-                                        or (not prefer_seating and _geo_ftype in _SEATING_TYPES)
+                                        or _is_non_surface(_geo_ftype)
+                                        or (not prefer_seating and _is_seating(_geo_ftype)
+                                            and not _seat_offers_top(_geo_ftype))
+                                        or (not prefer_seating and _geo_result in furn_map
+                                            and not _plausible_support(furn_map[_geo_result], out_dir))
                                     )
                                     if _geo_invalid:
                                         print(f"    [geo_vlm] VLM returned invalid [{_geo_result}] "
@@ -4750,7 +5233,26 @@ def run(output_dir: str | Path, first_only: bool = False, animate: bool = False,
                         except Exception as _gve:
                             print(f"    [geo_vlm] VLM disambiguation failed: {_gve}")
                         if not _geo_vlm_confirmed:
-                            furn_idx = nearest_idx
+                            # No VLM answer to settle it.  The centre-of-top distance
+                            # that triggered the override says little for a tall or
+                            # deep piece (an item in a bookcase's bottom cubby is far
+                            # from the bookcase's top centre), so keep the photo-based
+                            # pick when the item lies inside that piece's outline.
+                            _keep_cur = False
+                            if (not _cur_invalid_gc and not _same_type_override
+                                    and furn_idx in furn_map and furn_idx != nearest_idx):
+                                def _gc_proj(p3):
+                                    return _project_vertex(p3, cam_pos, right_v, up_c_v, fwd_v,
+                                                           fx, cx2, cy2)
+                                _d_cur_box = _point_rect_d2(mx, my, _projected_rect(
+                                    _furn_box_corners(furn_map[furn_idx]), _gc_proj))
+                                _keep_cur = _d_cur_box <= (0.02 * W) ** 2
+                                if _keep_cur:
+                                    print(f"    [geo_check] no VLM answer; item lies inside "
+                                          f"[{furn_idx}]'s outline — keeping it over nearest "
+                                          f"[{nearest_idx}]")
+                            if not _keep_cur:
+                                furn_idx = nearest_idx
                     else:
                         print(f"    [geo_check] cur=[{furn_idx}] d²={cur_d2:.0f}  "
                               f"nearest=[{nearest_idx}] d²={nearest_d2:.0f}  → keeping cur")
@@ -4935,48 +5437,40 @@ def run(output_dir: str | Path, first_only: bool = False, animate: bool = False,
             print(f"    [vlm] using keyword fallback: {vlm}")
 
         placement_type = vlm.get("placement_type", "on_surface")
+        if furn is None and furn_idx == -1:
+            placement_type = "on_floor"     # the VLM placed it on the floor / ground
         side           = vlm.get("surface_position", "center")
         depth_pos      = vlm.get("depth_position", "middle")
         facing         = vlm.get("facing")   # may be None if VLM didn't return it
 
-        # Objects with a clear user-facing side → always toward_room
-        _TOWARD_ROOM_TYPES = {
-            "monitor", "computer monitor", "laptop", "keyboard",
-            "computer keyboard", "tv", "television", "screen", "picture frame",
-            "desk lamp",  # desk lamp head is directional — honour VLM facing
-        }
-        # Objects that are symmetric / omni-directional → always any
-        _SYMMETRIC_FACING = {
-            "floor lamp", "vase", "plant", "mug", "cup",
-            "tray", "book", "books", "remote", "pillow", "cushion",
-        }
+        # Objects with a clear user-facing side (screens, framed art) → always
+        # toward_room; omni-directional ones → always any
         pl = phrase.lower()
-        if any(kw in pl for kw in _TOWARD_ROOM_TYPES):
+        if any_trait(pl, "screen", "framed_art"):
             facing = "toward_room"
             if facing != vlm.get("facing"):
                 print(f"    [facing] type-default → toward_room for '{phrase}'")
-        elif any(kw in pl for kw in _SYMMETRIC_FACING):
+        elif _omni_facing(pl):
             facing = "any"
         elif facing is None:
             facing = vlm.get("facing", "any") or "any"
 
         # Override placement type for seating + pillow combination
         if (placement_type == "on_surface"
-                and furn_type.lower() in _SEATING_TYPES
-                and any(w in phrase.lower() for w in ("pillow", "cushion"))):
+                and _is_seating(furn_type)
+                and _is_soft_textile(phrase)):
             placement_type = "against_back"
             print(f"    overriding to against_back (pillow on seating)")
 
         # Bed pillows: keep flat on surface (no tilting like a sofa cushion)
         # but force depth=back so they sit against the headboard end of the
-        # bed instead of floating in the middle.  Beds are NOT in
-        # _SEATING_TYPES so the against_back override above doesn't fire,
+        # bed instead of floating in the middle.  Beds are NOT seating
+        # so the against_back override above doesn't fire,
         # which is correct for bed pillows (they lie flat); but the default
         # depth=middle leaves them adrift on the mattress.
-        _BED_TYPES_DEC = {"bed", "single_bed", "double_bed", "bunk_bed"}
         if (placement_type == "on_surface"
-                and furn_type.lower() in _BED_TYPES_DEC
-                and any(w in phrase.lower() for w in ("pillow", "cushion"))):
+                and trait(furn_type, "bed")
+                and _is_soft_textile(phrase)):
             depth_pos = "back"
             print(f"    overriding depth_position → 'back' (pillow on bed → against headboard)")
 
@@ -5011,7 +5505,7 @@ def run(output_dir: str | Path, first_only: bool = False, animate: bool = False,
         # Compute world position
         world_pos: np.ndarray | None = None
 
-        if placement_type == "against_back" and furn_type.lower() in _SEATING_TYPES:
+        if placement_type == "against_back" and _is_seating(furn_type):
             if furn is None:
                 print(f"  against_back requested but no furniture — skipping")
                 continue
@@ -5097,9 +5591,16 @@ def run(output_dir: str | Path, first_only: bool = False, animate: bool = False,
                 world_pos = furn_pos + side_sign * offset * right_world
                 print(f"    on_floor: next to furniture side={side}")
             else:
-                # No reference furniture — place at floor origin with a small offset
-                world_pos = np.array([0.5, 0.0, 0.5], dtype=np.float64)
-                print(f"    on_floor: no reference furniture — placed at floor origin")
+                # No support piece: the floor point under the photo box's bottom
+                # centre (where the item meets the ground).
+                world_pos = (_floor_point_under_box(camera, box_px, _orig_ref_w, _orig_ref_h)
+                             if camera is not None and box_px else None)
+                if world_pos is not None:
+                    print(f"    on_floor: on the floor under its photo box at "
+                          f"({world_pos[0]:.2f}, {world_pos[2]:.2f})")
+                else:
+                    world_pos = np.array([0.5, 0.0, 0.5], dtype=np.float64)
+                    print(f"    on_floor: no reference furniture — placed at floor origin")
             rotation  = [[1,0,0],[0,1,0],[0,0,1]]
         else:
             placement_type = "on_surface"
@@ -5210,10 +5711,10 @@ def run(output_dir: str | Path, first_only: bool = False, animate: bool = False,
                 and (abs(_local_xz[0]) > furn["size_m"]["width_m"] / 2.0
                      or abs(_local_xz[1]) > furn["size_m"]["depth_m"] / 2.0)
             )
-            if facing == "toward_room" and furn_type.lower() not in _SEATING_TYPES:
+            if facing == "toward_room" and not _is_seating(furn_type):
                 R_furn = _rot_matrix(furn)
                 # The furniture's real front is R @ _local_front (the GLB's
-                # detected front), not R @ +Z — office8's desk has
+                # detected front), not R @ +Z — a desk with
                 # _local_front=-Z, so +Z aimed the monitor/lamp at the wall.
                 fwd = R_furn @ np.array(furn.get("_local_front") or [0.0, 0.0, 1.0],
                                         dtype=np.float64)
@@ -5225,7 +5726,7 @@ def run(output_dir: str | Path, first_only: bool = False, animate: bool = False,
                     _td_xz = np.array([toward_dir[0], toward_dir[2]])
                     seating_in_front = [
                         f for f in furn_list
-                        if f.get("type", "").lower() in _SEATING_TYPES
+                        if _is_seating(f.get("type", ""))
                         and "position_m" in f
                         and float(np.dot(
                             np.array(f["position_m"])[[0, 2]] - _furn_xz, _td_xz
@@ -5260,16 +5761,12 @@ def run(output_dir: str | Path, first_only: bool = False, animate: bool = False,
                             str(vlm.get("surface_position", "center"))
                                 .lower() == "center"
                         )
-                        _SCREEN_ITEMS_CENTRE = (
-                            "monitor", "computer monitor", "laptop",
-                            "keyboard", "computer keyboard", "tv", "television", "screen",
-                        )
-                        _is_screen_centre = any(kw in phrase.lower() for kw in _SCREEN_ITEMS_CENTRE)
+                        _is_screen_centre = trait(phrase, "screen")
                         # The ergonomic chair-centre rule is for a screen on a DESK.  A TV on a
                         # TV cabinet / console got pulled toward the sofa's axis and pushed to the
                         # back edge, away from where the photo shows it.
                         _ftype = str(furn.get("type") or furn.get("phrase") or "").lower()
-                        if _is_screen_centre and not any(k in _ftype for k in ("desk", "workstation", "computer table", "study table")):
+                        if _is_screen_centre and not trait(_ftype, "chairs_tuck_under"):
                             _is_screen_centre = False
                         _use_chair_centre = (
                             _is_screen_centre
@@ -5318,7 +5815,7 @@ def run(output_dir: str | Path, first_only: bool = False, animate: bool = False,
                     # Furniture has no yaw — last-resort aim at nearest seating.
                     seating_nearby = [
                         f for f in furn_list
-                        if f.get("type", "").lower() in _SEATING_TYPES
+                        if _is_seating(f.get("type", ""))
                         and "position_m" in f
                     ]
                     if seating_nearby and world_pos is None:  # may need a position first
@@ -5442,10 +5939,35 @@ def run(output_dir: str | Path, first_only: bool = False, animate: bool = False,
             # Count distinct mask blobs so the silhouette refinement can size
             # for ONE instance when SAM merged several piles into one segment.
             _mask_blob_count = 1
+            _vlm_count_early = None
             _mf_seg = seg.get("mask_file")
             if _mf_seg:
-                _mp_seg = out_dir / "decorations" / "segmented" / _mf_seg
-                _mask_blob_count = _count_mask_components(_mp_seg)
+                _seg_dir = out_dir / "decorations" / "segmented"
+                _mp_seg = _seg_dir / _mf_seg
+                # the other decorations' masks: one of them crossing in front
+                # splits this mask without making it two objects
+                _other_mps = [_seg_dir / _s["mask_file"]
+                              for _s in seg_data.get("segments", [])
+                              if _s.get("mask_file") and _s.get("mask_file") != _mf_seg]
+                _mask_blob_count = _count_mask_components(
+                    _mp_seg, other_mask_paths=_other_mps)
+                # Blobs alone do not make copies: ask the VLM now, so the
+                # silhouette sizes for the count that will be placed.
+                if (_mask_blob_count > 1 and crop_path is not None
+                        and placement_type == "on_surface"
+                        and any_trait(phrase, "small_decor", "soft_textile")
+                        and seg.get("quantity", 1) <= 1):
+                    try:
+                        _vlm_count_early = _vlm_count_instances(
+                            _PILImg.open(str(crop_path)).convert("RGB"), phrase,
+                            on_failure=None)
+                    except Exception as _ce:
+                        print(f"    [count_instances] failed: {_ce}")
+                    _n_rec = _reconcile_instance_count(_vlm_count_early, _mask_blob_count)
+                    if _n_rec != _mask_blob_count:
+                        print(f"    [count_instances] mask has {_mask_blob_count} blobs, "
+                              f"VLM counts {_n_rec} — sizing for {_n_rec}")
+                    _mask_blob_count = _n_rec
             entry["_vggt_h"] = _vggt_deco_height(out_dir, _mf_seg)
             refined_scale = _silhouette_scale_refine(
                 entry, box_px, camera,
@@ -5464,18 +5986,17 @@ def run(output_dir: str | Path, first_only: bool = False, animate: bool = False,
             _cap_d = None
             _cap_h = None
             _floor_h = None
-            for _kw, _lo_h, _hi_h, _max_w, _max_d in _SIZE_CLAMPS:
-                if _kw in phrase.lower():
-                    _cap_w = _max_w
-                    _cap_d = _max_d
-                    _cap_h = _hi_h
-                    _floor_h = _lo_h
-                    break
+            _cl = _size_clamp(phrase)
+            if _cl is not None:
+                _floor_h, _cap_h, _cap_w, _cap_d = _cl
             if _cap_w is not None and scale > 1e-6:
                 _native_w = entry["size_m"].get("width_m",  0.3) / scale
                 _native_h = entry["size_m"].get("height_m", 0.3) / scale
                 _native_d = entry["size_m"].get("depth_m",  0.3) / scale
-                _cap_scale = refined_scale
+                # The largest scale the caps allow, on its own: the floor
+                # below is bounded by THIS, not by the silhouette scale (a
+                # min() seeded with refined_scale made the floor a no-op).
+                _cap_scale = float("inf")
                 if _cap_w and _native_w > 1e-6:
                     _cap_scale = min(_cap_scale, _cap_w / _native_w)
                 if _cap_d and _native_d > 1e-6:
@@ -5497,7 +6018,8 @@ def run(output_dir: str | Path, first_only: bool = False, animate: bool = False,
                 # 0.22, which then violates the type's max width cap
                 # and produces ~0.9 m wide books that fill the table.
                 # Cap takes precedence over floor.
-                if _floor_h is not None and _native_h > 1e-6:
+                if (_floor_h is not None and _native_h > 1e-6
+                        and not _lying_flat(phrase, _native_w, _native_d, _native_h)):
                     _floor_scale = _floor_h / _native_h
                     # Don't let the floor exceed the cap.  _cap_scale
                     # was just computed above; refined_scale was
@@ -5534,12 +6056,9 @@ def run(output_dir: str | Path, first_only: bool = False, animate: bool = False,
         # ask the VLM how many distinct instances are visible in the reference
         # crop.  If count > 1, DUPLICATE the entry and arrange copies along
         # the mask's long axis instead of stretching one mesh to cover them.
-        _MULTI_CHECK_TYPES = ("book", "books", "tray", "magazine", "journal",
-                               "notebook", "folder", "candle", "mug", "cup",
-                               "plant", "vase", "pillow", "cushion")
         if (placement_type == "on_surface"
                 and box_px is not None and crop_path is not None
-                and any(kw in phrase.lower() for kw in _MULTI_CHECK_TYPES)
+                and any_trait(phrase, "small_decor", "soft_textile")
                 and seg.get("quantity", 1) <= 1  # segmentation didn't already say N
                 and camera is not None and _furn_render_ds is not None):
             try:
@@ -5567,15 +6086,15 @@ def run(output_dir: str | Path, first_only: bool = False, animate: bool = False,
                 # are N piles, trust that as a hard floor on _n_instances —
                 # the silhouette refine has already shrunk per-instance size,
                 # so we DO want N copies regardless of the bbox heuristic.
-                if _mask_blob_count > 1:
+                if _mask_blob_count > 1 or _vlm_count_early is not None:
                     _need_count = True
                 if _need_count:
-                    _crop_img = _PILImg.open(str(crop_path)).convert("RGB")
-                    _n_instances = _vlm_count_instances(_crop_img, phrase)
-                    if _mask_blob_count > 1 and _n_instances < _mask_blob_count:
-                        print(f"    [count_instances] VLM said {_n_instances}, "
-                              f"raising to mask-blob count {_mask_blob_count}")
-                        _n_instances = _mask_blob_count
+                    if _vlm_count_early is not None:
+                        _n_vlm = _vlm_count_early          # asked before sizing
+                    else:
+                        _crop_img = _PILImg.open(str(crop_path)).convert("RGB")
+                        _n_vlm = _vlm_count_instances(_crop_img, phrase, on_failure=None)
+                    _n_instances = _reconcile_instance_count(_n_vlm, _mask_blob_count)
                 else:
                     _n_instances = 1
                 if _n_instances > 1:
@@ -5583,7 +6102,7 @@ def run(output_dir: str | Path, first_only: bool = False, animate: bool = False,
                     # appear SIDE-BY-SIDE in the rendered image along the
                     # mask's long axis — NOT along the furniture's local
                     # right axis, which may be diagonal relative to the
-                    # camera (e.g. living_room9's coffee table has its local
+                    # camera (e.g. a coffee table with its local
                     # +X pointing into the -x,-z quadrant, so spreading along
                     # it made the two book stacks appear "one behind the
                     # other" in the render).  Use the camera-aligned
@@ -5684,7 +6203,8 @@ def run(output_dir: str | Path, first_only: bool = False, animate: bool = False,
                 _arm_render = _PILImg.open(step_path).convert("RGB")
                 _arm_result = _vlm_arm_rest_check(_arm_render, _ref_photo, phrase)
                 if _arm_result is not None and _arm_result.get("overlap"):
-                    _arm_dir = _arm_result.get("direction", "")
+                    _arm_sign = _arm_rest_move_sign(_arm_result)
+                    _arm_dir = {1.0: "right", -1.0: "left"}.get(_arm_sign, "?")
                     _arm_shift = float(_arm_result.get("shift_m", 0.10))
                     # Skip arm-rest shift entirely when the pillow is already
                     # essentially centred on its sofa.  The VLM frequently
@@ -5707,7 +6227,11 @@ def run(output_dir: str | Path, first_only: bool = False, animate: bool = False,
                     #      already fills it (no room to shift without going
                     #      past the sofa edge).
                     _skip_arm_shift_reason = None
-                    if abs(_arm_cx_local) < 0.05:
+                    if _arm_sign == 0.0 or camera is None:
+                        # The answer is in image left/right; without a
+                        # camera (or a direction) there is no frame to map it.
+                        _skip_arm_shift_reason = "no usable image direction"
+                    elif abs(_arm_cx_local) < 0.05:
                         _skip_arm_shift_reason = (
                             f"pillow already centred (cx_local="
                             f"{_arm_cx_local:.3f}m)")
@@ -5725,27 +6249,15 @@ def run(output_dir: str | Path, first_only: bool = False, animate: bool = False,
                                     f"{_sb_max:+.3f}] (only "
                                     f"{_seat_room_total*100:+.0f}cm slack)")
                     if _skip_arm_shift_reason is not None:
-                        print(f"    [arm_rest] VLM said overlap on {_arm_dir} but "
+                        print(f"    [arm_rest] VLM said move {_arm_dir} but "
                               f"{_skip_arm_shift_reason} — ignoring")
                     else:
-                        print(f"    [arm_rest] VLM: overlap on {_arm_dir} arm rest — shift {_arm_shift:.2f}m toward center")
-                        # Shift in the OPPOSITE direction of the overlapping arm rest,
-                        # using the camera's horizontal right axis (not sofa-local) so
-                        # "left/right" matches camera perspective which VLM reasons about.
-                        _arm_sign = -1.0 if _arm_dir == "right" else 1.0  # move AWAY from arm rest
-                        if camera is not None:
-                            from object_placement.wall_mounted.wall_mounted_object_placement import _camera_axes as _cam_ax
-                            _c_cp = np.array(camera["position_m"], dtype=np.float64)
-                            _c_la = np.array(camera["look_at_m"],  dtype=np.float64)
-                            _c_up = np.array(camera.get("up", [0, 1, 0]), dtype=np.float64)
-                            _cam_right, _, _ = _cam_ax(_c_cp, _c_la, _c_up)
-                            _cam_right = np.array(_cam_right, dtype=np.float64)
-                            _cam_right[1] = 0.0  # keep horizontal
-                            _cam_right /= (np.linalg.norm(_cam_right) + 1e-9)
-                            _shift_dir = _cam_right
-                        else:
-                            _right_w, _, _ = _world_axes(furn) if furn is not None else (np.array([1, 0, 0]), None, None)
-                            _shift_dir = _right_w
+                        print(f"    [arm_rest] VLM: arm-rest overlap — move {_arm_dir} {_arm_shift:.2f}m toward center")
+                        # The answer is the direction of travel in the image,
+                        # so move along the camera's horizontal image-right
+                        # axis (not sofa-local, whose sign depends on how the
+                        # sofa faces the camera).
+                        _shift_dir = _image_right_horizontal(camera)
                         _new_pos = _arm_pre_pos + _arm_sign * _arm_shift * _shift_dir
                         # Clamp result to keep pillow inside sofa BBox (sofa-local
                         # cx must stay within sofa_half_w − pillow_half_w − arm_reserve).
@@ -5894,7 +6406,7 @@ def run(output_dir: str | Path, first_only: bool = False, animate: bool = False,
                 _new_y = _actual_surface_height(out_dir,
                                                  float(_resolve_pos[0]),
                                                  float(_resolve_pos[2]),
-                                                 _old_y)
+                                                 _old_y, furn=furn)
                 if _new_y == _old_y:
                     print(f"    [collide_resolve] post-nudge raycast missed — reverting nudge")
                     _resolve_pos = world_pos.copy()
@@ -5997,7 +6509,7 @@ def run(output_dir: str | Path, first_only: bool = False, animate: bool = False,
                     # moving to a DIFFERENT seating piece — VLM confuses sofas.
                     # Allow only corrections to non-seating furniture (genuine mistakes).
                     _vfy_ph = phrase.lower()
-                    _vfy_is_ab = any(kw in _vfy_ph for kw in _AGAINST_BACK_PHRASES)
+                    _vfy_is_ab = _is_soft_textile(_vfy_ph)
                     _vfy_cur_type = furn_map.get(furn_idx, {}).get("type", "").lower() if furn_idx >= 0 else ""
                     _vfy_new_type = furn_map.get(correct_idx, {}).get("type", "").lower() if correct_idx >= 0 else ""
                     if seg.get("_dedup_protect_src") and _vfy_is_ab:
@@ -6009,8 +6521,8 @@ def run(output_dir: str | Path, first_only: bool = False, animate: bool = False,
                         print(f"  [verify] pillow on [{furn_idx}] is dedup-protected "
                               f"(sibling already redistributed) — blocking correction to [{correct_idx}]")
                         correct_idx = furn_idx
-                    elif (_vfy_is_ab and _vfy_cur_type in _SEATING_TYPES
-                            and _vfy_new_type in _SEATING_TYPES
+                    elif (_vfy_is_ab and _is_seating(_vfy_cur_type)
+                            and _is_seating(_vfy_new_type)
                             and _vfy_cur_type == _vfy_new_type):
                         # Only block same-type seating corrections (sofa↔sofa, chair↔chair)
                         # — VLM reliably confuses same-type instances but is correct when
@@ -6019,8 +6531,11 @@ def run(output_dir: str | Path, first_only: bool = False, animate: bool = False,
                               f"correction to [{correct_idx}] (VLM confuses same-room {_vfy_cur_type}s)")
                         correct_idx = furn_idx
                     elif (not _vfy_is_ab
-                          and _vfy_cur_type not in _SEATING_TYPES
-                          and _vfy_new_type in _SEATING_TYPES):
+                          and not _is_seating(_vfy_cur_type)
+                          and _is_seating(_vfy_new_type)
+                          # a stool / ottoman top is a real place to set things:
+                          # when verify sees the item on it in the photo, move it
+                          and not _seat_offers_top(_vfy_new_type)):
                         # Block moving flat-surface items (books, lamps, monitors,
                         # keyboards) from a table onto seating.  These items can't
                         # physically rest on a sofa/chair seat — correcting them
@@ -6116,6 +6631,14 @@ def run(output_dir: str | Path, first_only: bool = False, animate: bool = False,
                             d_new = _pd(correct_idx)
                             d_cur = _pd(furn_idx)
                             print(f"    [verify geo] new=[{correct_idx}] d²={d_new:.0f}  cur=[{furn_idx}] d²={d_cur:.0f}")
+
+                            def _pd_box(fidx):
+                                f2 = furn_map.get(fidx)
+                                if f2 is None:
+                                    return float("inf")
+                                return _point_rect_d2(_mx, _my, _projected_rect(
+                                    _furn_box_corners(f2),
+                                    lambda p3: _project_vertex(p3, _cp, _rv, _uv, _fv, _fx, _cx2, _cy2)))
                             # Skip geo check when furniture TYPES differ — the VLM
                             # correctly identified a type mismatch (e.g. sofa→coffee table),
                             # so trust the type correction even if geometrically farther.
@@ -6191,9 +6714,8 @@ def run(output_dir: str | Path, first_only: bool = False, animate: bool = False,
                                 # geometric sense.  This guards against a
                                 # common VLM hallucination where it claims a
                                 # photo pillow is on a table.
-                                _SEATING_LOWER = {t.lower() for t in _SEATING_TYPES}
-                                _both_seating = (_vfy_cur_ftype in _SEATING_LOWER
-                                                  and _vfy_new_ftype in _SEATING_LOWER)
+                                _both_seating = (_is_seating(_vfy_cur_ftype)
+                                                  and _is_seating(_vfy_new_ftype))
                                 # Seating→seating swaps (sofa↔chair, sofa↔armchair…)
                                 # for an against_back pillow are treated like
                                 # same-type swaps for geometric purposes:
@@ -6206,8 +6728,8 @@ def run(output_dir: str | Path, first_only: bool = False, animate: bool = False,
                                 # verify VLM mistakenly identify it as on a
                                 # neighbouring seating piece.
                                 if (placement_type == "against_back"
-                                        and _vfy_cur_ftype in _SEATING_LOWER
-                                        and _vfy_new_ftype not in _SEATING_LOWER):
+                                        and _is_seating(_vfy_cur_ftype)
+                                        and not _is_seating(_vfy_new_ftype)):
                                     print(f"    [verify geo] type mismatch "
                                           f"({_vfy_cur_ftype}→{_vfy_new_ftype}) but pillow needs "
                                           f"a seat back — blocking move off seating")
@@ -6224,7 +6746,17 @@ def run(output_dir: str | Path, first_only: bool = False, animate: bool = False,
                                           f"blocking spurious type correction")
                                     new_furn = None
                                     correct_idx = furn_idx
-                                elif d_new > 5.0 * max(d_cur, 1.0):
+                                elif (d_new > 5.0 * max(d_cur, 1.0)
+                                      # The current piece cannot hold the item at
+                                      # all (nothing to stand on): any piece that
+                                      # can is a better answer than keeping it.
+                                      and not (not _plausible_support(furn_map.get(furn_idx), out_dir)
+                                               and _plausible_support(new_furn, out_dir))
+                                      # Distances to the pieces' OUTLINES, not to the
+                                      # centres of their tops: an item low in a tall
+                                      # unit is far from its top centre yet inside it.
+                                      and _correction_is_far_fetched(_pd_box(correct_idx),
+                                                                     _pd_box(furn_idx), _W)):
                                     # General sanity check: even when the verify
                                     # VLM picks a different TYPE, reject if the
                                     # new target is dramatically farther in
@@ -6261,7 +6793,7 @@ def run(output_dir: str | Path, first_only: bool = False, animate: bool = False,
                         new_world_pos = None
                         new_rotation  = rotation
 
-                        if placement_type == "against_back" and new_furn_type.lower() in _SEATING_TYPES:
+                        if placement_type == "against_back" and _is_seating(new_furn_type):
                             _vfy_pref_cx = _bbox_preferred_cx(new_furn, box_px, camera,
                                                               img_w=int(_orig_ref_w),
                                                               img_h=int(_orig_ref_h),
@@ -6400,20 +6932,21 @@ def run(output_dir: str | Path, first_only: bool = False, animate: bool = False,
                                         # Apply per-type cap on the refined scale
                                         _vfy_cap_w = _vfy_cap_d = _vfy_cap_h = None
                                         _vfy_floor_h = None
-                                        for _vk, _vlh, _vhh, _vmw, _vmd in _SIZE_CLAMPS:
-                                            if _vk in phrase.lower():
-                                                _vfy_cap_w = _vmw
-                                                _vfy_cap_d = _vmd
-                                                _vfy_cap_h = _vhh
-                                                _vfy_floor_h = _vlh
-                                                break
-                                        _vfy_cap_scale = _vfy_refined
+                                        _vcl = _size_clamp(phrase)
+                                        if _vcl is not None:
+                                            (_vfy_floor_h, _vfy_cap_h,
+                                             _vfy_cap_w, _vfy_cap_d) = _vcl
+                                        # caps on their own (see size_floor
+                                        # at placement for why not seeded
+                                        # with the silhouette scale)
+                                        _vfy_cap_scale = float("inf")
                                         _vfy_native_h = None
                                         if _vfy_old_scale > 1e-6 and _vfy_cap_w:
                                             _nw = entry["size_m"].get("width_m",  0.3) / _vfy_old_scale
                                             _nh = entry["size_m"].get("height_m", 0.3) / _vfy_old_scale
                                             _nd = entry["size_m"].get("depth_m",  0.3) / _vfy_old_scale
-                                            _vfy_native_h = _nh
+                                            if not _lying_flat(phrase, _nw, _nd, _nh):
+                                                _vfy_native_h = _nh
                                             if _vfy_cap_w and _nw > 1e-6:
                                                 _vfy_cap_scale = min(_vfy_cap_scale, _vfy_cap_w / _nw)
                                             if _vfy_cap_d and _nd > 1e-6:
@@ -6481,10 +7014,10 @@ def run(output_dir: str | Path, first_only: bool = False, animate: bool = False,
 
         # VLM orientation check for directional objects (desk lamp, monitor, etc.)
         # Compare the reference crop to the step render and flip 180° if wrong.
-        _ORIENT_CHECK_TYPES = {
-            "desk lamp", "monitor", "computer monitor", "laptop",
-            "keyboard", "computer keyboard", "tv", "television", "screen",
-        }
+        def _orient_check_item(ph):
+            # screens and lamps that stand on a surface
+            return trait(ph, "screen") or (trait(ph, "light_source")
+                                           and not trait(ph, "floor_furniture"))
         # Skip the VLM orientation check for SCREEN-like items (monitor,
         # keyboard, laptop, tv) when we have a reliable toward_dir from the
         # desk front + matched chair.  For those items the screen MUST face
@@ -6493,22 +7026,14 @@ def run(output_dir: str | Path, first_only: bool = False, animate: bool = False,
         # screen face the camera (and away from the user).  LAMPS are
         # different: their orientation is visual-aesthetic only, so the VLM
         # comparison to the reference crop is still useful.
-        _SCREEN_ORIENT_TYPES = {
-            "monitor", "computer monitor", "laptop", "keyboard",
-            "computer keyboard", "tv", "television", "screen",
-        }
-        # facing=any rectangular on_surface items (books, trays, boxes) also
-        # benefit from a VLM 90°-rotation visual check — the GLB's default yaw
-        # may put the long axis in the wrong direction.
-        _RECT_ANY_ORIENT_TYPES = (
-            "book", "books", "tray", "laptop", "remote",
-            "magazine", "journal", "notebook", "folder",
-        )
-        _is_screen_item = any(kw in phrase.lower() for kw in _SCREEN_ORIENT_TYPES)
+        # facing=any rectangular small on_surface items (books, trays, boxes)
+        # also benefit from a VLM 90°-rotation visual check — the GLB's default
+        # yaw may put the long axis in the wrong direction.
+        _is_screen_item = trait(phrase, "screen")
         _is_rect_any_item = (
             facing == "any"
             and placement_type == "on_surface"
-            and any(kw in phrase.lower() for kw in _RECT_ANY_ORIENT_TYPES)
+            and trait(phrase, "small_decor") and trait(phrase, "rectangular_top")
         )
         # Screens with a reliable toward_dir should NOT get VLM orient
         # corrections — we've seen the VLM flip back and forth between
@@ -6525,7 +7050,7 @@ def run(output_dir: str | Path, first_only: bool = False, animate: bool = False,
             and not _screen_with_toward
             and (
                 (facing == "toward_room"
-                 and any(kw in phrase.lower() for kw in _ORIENT_CHECK_TYPES))
+                 and _orient_check_item(phrase))
                 or _is_rect_any_item
             )
         )
@@ -6954,13 +7479,14 @@ def run(output_dir: str | Path, first_only: bool = False, animate: bool = False,
                                    inpaint_dir=inpaint_dir)
                         _new_render = _PILImg.open(
                             str(_new_render_path)).convert("RGB")
-                        # Pairwise compare new vs current.
+                        # Pairwise compare: current is A, the new step B, so a
+                        # tie or a left-panel bias keeps the current orientation.
                         _w_pick = _vlm_compare_two_renders(
-                            _crop_img, _new_render, _chain_curr_render, phrase)
+                            _crop_img, _chain_curr_render, _new_render, phrase)
                         print(f"    [hillclimb] {_dir_tag} step {_hc + 1}: "
-                              f"compare new (cum {_new_cum:+.0f}°) vs "
-                              f"current (cum {_curr_cum:+.0f}°) → {_w_pick}")
-                        if _w_pick == "A":   # new wins
+                              f"compare current (cum {_curr_cum:+.0f}°) vs "
+                              f"new (cum {_new_cum:+.0f}°) → {_w_pick}")
+                        if _w_pick == "B":   # new wins
                             _curr_R   = _new_R
                             _curr_w   = _new_w
                             _curr_d   = _new_d
@@ -6969,7 +7495,7 @@ def run(output_dir: str | Path, first_only: bool = False, animate: bool = False,
                             _curr_cum = _new_cum
                             _chain_curr_render = _new_render
                             _advanced += 1
-                        else:                 # current wins or VLM failed
+                        else:     # current wins, a tie, or the VLM failed
                             break
                     return (_curr_R, _curr_w, _curr_d, _curr_smw, _curr_smd,
                             _curr_cum, _chain_curr_render, _advanced)
@@ -7533,8 +8059,9 @@ def run(output_dir: str | Path, first_only: bool = False, animate: bool = False,
     # benefit from the final scene-context check, since their distinctive
     # silhouette (lamp arm, book spine) makes the VLM's judgement more
     # reliable.
-    _REFINE_KEYWORDS = ("lamp", "keyboard", "book", "vase", "plant",
-                        "tray", "remote")
+    def _refine_item(ph):
+        # small directional items except screens
+        return any_trait(ph, "small_decor", "light_source") and not trait(ph, "screen")
     if _ref_photo is not None:
         # Disabled: the placement-time `yaw_pick` + `verify_orient`
         # already settles each directional item's orientation.
@@ -7586,7 +8113,7 @@ def run(output_dir: str | Path, first_only: bool = False, animate: bool = False,
             _changed_in_pass = False
             for _e in placements:
                 _phrase = (_e.get("phrase") or "").lower()
-                if not any(kw in _phrase for kw in _REFINE_KEYWORDS):
+                if not _refine_item(_phrase):
                     continue
                 _seg_idx = int(_e.get("seg_index", -1))
                 _crop_file = _crop_by_seg.get(_seg_idx)
@@ -7635,12 +8162,7 @@ def run(output_dir: str | Path, first_only: bool = False, animate: bool = False,
                     # a 180° net correction.  Symmetric / rectangular
                     # items (books, trays) stop on the first repeat —
                     # the VLM is unreliable on their orientation.
-                    _DIRECTIONAL_KW_FR = (
-                        "lamp", "monitor", "screen", "tv", "television",
-                        "laptop", "keyboard",
-                    )
-                    _is_directional_fr = any(
-                        kw in _phrase for kw in _DIRECTIONAL_KW_FR)
+                    _is_directional_fr = any_trait(_phrase, "light_source", "screen")
                     _SAME_ACTION_LIMIT_FR = 2 if _is_directional_fr else 1
                     if _it > 0 and _last_action == _action:
                         _same_action_count_final += 1
@@ -7725,10 +8247,6 @@ def run(output_dir: str | Path, first_only: bool = False, animate: bool = False,
     # (left/center/right × back/middle/front) and we snap the object
     # there.  Per-item visited-slot guard prevents back-and-forth.
     if _ref_photo is not None:
-        _POS_REFINE_KEYWORDS = ("pillow", "cushion", "lamp", "book",
-                                "monitor", "keyboard", "vase", "plant",
-                                "tray", "remote", "laptop", "screen",
-                                "bowl", "candle", "frame", "clock")
         _POS_REFINE_PASSES = 2
         _POS_REFINE_TOL_M = 0.05  # 5 cm — already in slot if within this
         _crop_by_seg_pr = {
@@ -7750,19 +8268,22 @@ def run(output_dir: str | Path, first_only: bool = False, animate: bool = False,
             _n_into = float(np.linalg.norm(_into_h))
             if _n_into > 1e-9:
                 _cam_into_w = _into_h / _n_into
-                _cam_right_w = np.cross(np.array([0., 1., 0.]),
-                                         _cam_into_w)
+                # into x up (not up x into): that is the renderer's
+                # image-right (see _image_right_horizontal).
+                _cam_right_w = np.cross(_cam_into_w,
+                                         np.array([0., 1., 0.]))
                 _n_r = float(np.linalg.norm(_cam_right_w))
                 if _n_r > 1e-9:
                     _cam_right_w = _cam_right_w / _n_r
                 else:
                     _cam_right_w = np.array([1., 0., 0.])
             else:
+                # a camera looking down -Z sees +X on its right
                 _cam_right_w = np.array([1., 0., 0.])
-                _cam_into_w  = np.array([0., 0., 1.])
+                _cam_into_w  = np.array([0., 0., -1.])
         except Exception:
             _cam_right_w = np.array([1., 0., 0.])
-            _cam_into_w  = np.array([0., 0., 1.])
+            _cam_into_w  = np.array([0., 0., -1.])
 
         def _pr_slot_to_local_xz(side: str, depth: str,
                                   entry: dict, furn: dict
@@ -7870,7 +8391,8 @@ def run(output_dir: str | Path, first_only: bool = False, animate: bool = False,
                 if _e.get("_pos_locked"):
                     continue
                 _phrase = (_e.get("phrase") or "").lower()
-                if not any(kw in _phrase for kw in _POS_REFINE_KEYWORDS):
+                if not any_trait(_phrase, "soft_textile", "small_decor", "light_source",
+                                 "screen", "framed_art"):
                     continue
                 _ptype = _e.get("placement_type", "on_surface")
                 if _ptype not in ("against_back", "on_surface"):
@@ -8111,7 +8633,7 @@ def run(output_dir: str | Path, first_only: bool = False, animate: bool = False,
                     _new_y_pr = _actual_surface_height(
                         out_dir, float(_new_pos_pr[0]),
                         float(_new_pos_pr[2]),
-                        float(_cur_pos_pr[1]))
+                        float(_cur_pos_pr[1]), furn=_furn)
                     if abs(_new_y_pr - float(_cur_pos_pr[1])) > 0.10:
                         print(f"    [pos_refine] '{_phrase}' on "
                               f"{_ftype_pr}[{_fi}]: target slot "
@@ -8415,7 +8937,9 @@ def run(output_dir: str | Path, first_only: bool = False, animate: bool = False,
                         out_dir,
                         float(_new_pos_fc[0]),
                         float(_new_pos_fc[2]),
-                        float(_p_pos_fc[1]))
+                        float(_p_pos_fc[1]),
+                        furn=(_furn_fc if _entry_fc.get("placement_type", "on_surface")
+                              == "on_surface" else None))
                     _new_pos_fc[1] = _new_y_fc
                 except Exception:
                     _new_pos_fc[1] = float(_p_pos_fc[1])
@@ -8964,6 +9488,29 @@ small = a few cm, medium = about a tenth of the {furn_type}, large = about a fif
 Return ONLY the JSON."""
 
 
+def _floor_point_under_box(camera: dict, box_px, W: float, H: float,
+                           floor_y: float = 0.0):
+    """World point where the camera ray through the bottom centre of ``box_px``
+    (photo pixels, image W x H) meets the floor plane y = floor_y; None when the
+    ray does not go down to the floor in front of the camera."""
+    try:
+        p0 = np.array(camera["position_m"], float)
+        f = np.array(camera["look_at_m"], float) - p0; f /= np.linalg.norm(f)
+        r = np.cross(f, [0.0, 1.0, 0.0]); r /= np.linalg.norm(r); u = np.cross(r, f)
+        fx = W / (2.0 * np.tan(np.radians(float(camera["hfov_deg"])) / 2.0))
+        px = (float(box_px[0]) + float(box_px[2])) / 2.0
+        py = float(box_px[3])
+    except (KeyError, TypeError, ValueError, IndexError):
+        return None
+    d = f + ((px - W / 2.0) / fx) * r - ((py - H / 2.0) / fx) * u
+    if d[1] >= -1e-6:
+        return None
+    t = (floor_y - p0[1]) / d[1]
+    if t <= 0:
+        return None
+    return p0 + t * d
+
+
 def _cam_project_fn(camera: dict, W: int, H: int):
     p0 = np.array(camera["position_m"], float)
     f = np.array(camera["look_at_m"], float) - p0; f /= np.linalg.norm(f)
@@ -8980,9 +9527,31 @@ def _cam_project_fn(camera: dict, W: int, H: int):
     return proj, rh, fh
 
 
+def _nudge_render_crop(photo_crop, scale, item_box, size):
+    """Render crop for one nudge question, in render pixels.
+
+    Starts from the photo's crop around the support (scaled to the render) and
+    grows it to contain the item's own projected box with a margin: the support
+    can sit elsewhere in the render than in the photo, and a crop taken only
+    from photo coordinates then shows neither the item nor its highlight."""
+    sx, sy = scale
+    W, H = size
+    x0, y0, x1, y1 = (photo_crop[0] * sx, photo_crop[1] * sy,
+                      photo_crop[2] * sx, photo_crop[3] * sy)
+    bx0, by0, bx1, by1 = item_box
+    m = 0.25 * max(bx1 - bx0, by1 - by0, 1.0)
+    x0, y0 = min(x0, bx0 - m), min(y0, by0 - m)
+    x1, y1 = max(x1, bx1 + m), max(y1, by1 + m)
+    x0, y0 = max(0, int(x0)), max(0, int(y0))
+    x1, y1 = min(int(W), int(x1)), min(int(H), int(y1))
+    if x1 <= x0 or y1 <= y0:
+        return (0, 0, int(W), int(H))
+    return (x0, y0, x1, y1)
+
+
 def _deco_nudge_loop(out_dir, placements, placements_dir, inpaint_dir, camera,
                      ref_photo, furn_map, furn_box_px_by_idx, seg_box_by_idx) -> None:
-    """12-18 (user): let the VLM pull each on-surface decoration toward / away from
+    """Let the VLM pull each on-surface decoration toward / away from
     the viewer (and left / right) until its spot on the furniture matches the photo.
     Runs after the geometric placement and the slot refine.  No pass cap: an item
     stops when the VLM says it matches or when its moves stop having an effect;
@@ -9027,8 +9596,15 @@ def _deco_nudge_loop(out_dir, placements, placements_dir, inpaint_dir, camera,
                 st["done"] = True; continue
             xs, ys = [q[0] for q in pts], [q[1] for q in pts]
             rr = rimg.copy(); _IDraw.Draw(rr).rectangle([min(xs), min(ys), max(xs), max(ys)], outline=(255, 0, 0), width=4)
-            rr = rr.crop([int(cb[0] * sx), int(cb[1] * sy), int(cb[2] * sx), int(cb[3] * sy)])
+            rr = rr.crop(_nudge_render_crop(cb, (sx, sy), (min(xs), min(ys), max(xs), max(ys)),
+                                            rimg.size))
             phrase = e.get("phrase", "object"); ftype = furn.get("type", "furniture")
+            # A move that changed nothing visible would be asked about again with
+            # the same images: stop instead of looping blind.
+            if st.get("prev_rr") is not None and _renders_look_same(st["prev_rr"], rr):
+                print(f"    [nudge] '{phrase}': last move changed nothing visible — stopping")
+                st["done"] = True; continue
+            st["prev_rr"] = rr
             res = _vlm_call_json([
                 {"type": "text", "text": _NUDGE_PROMPT.format(phrase=phrase, furn_type=ftype)},
                 {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{_encode_pil(ph)}"}},
@@ -9057,10 +9633,22 @@ def _deco_nudge_loop(out_dir, placements, placements_dir, inpaint_dir, camera,
             mx = max(0.0, float(fsz["width_m"]) / 2 - hw); mz = max(0.0, float(fsz["depth_m"]) / 2 - hd)
             cx, cz = float(np.clip(cx, -mx, mx)), float(np.clip(cz, -mz, mz))
             new = fp + cx * Rf[:, 0] + cz * Rf[:, 2]
-            ny = _actual_surface_height(out_dir, float(new[0]), float(new[2]), float(pos[1]))
-            if abs(ny - pos[1]) > 0.10:
+            # Height from the support's own top at both spots: the nudge moves an
+            # item across the top, and its base must stay on that top.  Measuring
+            # the new spot against the item's CURRENT height (the old rule) kept an
+            # item that had been dropped inside a lidless cabinet at that height
+            # and slid it further in.  Shelving keeps the item's own shelf.
+            _nom = float(pos[1])
+            if not any_trait(ftype, "open_shelving"):
+                _nom = max(_nom, float(fp[1]) + float(furn.get("eff_h", pos[1] - fp[1])))
+            cy = _actual_surface_height(out_dir, float(pos[0]), float(pos[2]), _nom, furn=furn)
+            ny = _actual_surface_height(out_dir, float(new[0]), float(new[2]), _nom, furn=furn)
+            if abs(ny - cy) > 0.10:
                 print(f"    [nudge] '{phrase}': move would leave the top — stopping"); st["done"] = True; continue
             new[1] = ny
+            if _penetrates_support(out_dir, furn, new, hw, hd, hh):
+                print(f"    [nudge] '{phrase}': move would push it into the {ftype} — stopping")
+                st["done"] = True; continue
             if float(np.linalg.norm(new - pos)) < 0.01:
                 print(f"    [nudge] '{phrase}': at the edge of the top — stopping"); st["done"] = True; continue
             e["position_m"] = new.tolist(); moved += 1
@@ -9124,6 +9712,47 @@ def _do_render(out_dir: Path, placements_so_far: list[dict], dst: Path,
 
     _render_scene_glb(resolved, camera, base_img, dst,
                       furn_zbuf=furn_zbuf, inpaint_dir=_inpaint_dir)
+
+
+# A VGGT height this many times off our (VLM-based) height is a disagreement
+# to settle, not a correction to apply.
+_VGGT_H_DISAGREE = 1.4
+
+
+def _reconcile_vggt_height(vggt_h: float, our_h: float,
+                           prior_h: "float | None",
+                           fit_ratio: float) -> "tuple[float, str, str]":
+    """Scale ratio for a decoration from the photo's VGGT height.
+
+    The VGGT height is the vertical extent of the VISIBLE mask: occlusion (a
+    vase behind another), a mask trimmed by a neighbour, or a thin top that the
+    low-resolution point map loses all make it SHORTER than the object, never
+    taller, so a big shrink is weak evidence on its own.  When VGGT and our
+    height (from the VLM's size answer) differ by more than _VGGT_H_DISAGREE,
+    the object's typical height decides which is plausible; with no typical
+    height a big shrink is not trusted, a big growth is (clamped as before).
+    When VGGT loses, the mask is treated as partial: the same mask's 2-D
+    silhouette fit is equally fragmentary, so it may only nudge the size
+    (0.85-1.30, the band used for partial masks).
+
+    Returns (ratio, mode, note)."""
+    r = vggt_h / max(our_h, 1e-6)
+    accept = float(np.clip(r, 0.6, 1.6))
+    if 1.0 / _VGGT_H_DISAGREE <= r <= _VGGT_H_DISAGREE:
+        return accept, "vggt-height", "VGGT agrees within tolerance"
+    if prior_h and prior_h > 0:
+        vggt_off = abs(np.log(vggt_h / prior_h))
+        ours_off = abs(np.log(our_h / prior_h))
+        if vggt_off < ours_off:
+            return accept, "vggt-height", (
+                f"VGGT closer to typical {prior_h:.2f} m")
+        reason = f"ours closer to typical {prior_h:.2f} m"
+    elif r > 1.0:
+        return accept, "vggt-height", "VGGT taller, no typical height"
+    else:
+        reason = "VGGT much shorter (occluded mask?), no typical height"
+    return (float(np.clip(fit_ratio, 0.85, 1.30)), "vggt-rejected",
+            f"VGGT rejected: {reason}")
 
 
 def _silhouette_scale_refine(
@@ -9303,11 +9932,13 @@ def _silhouette_scale_refine(
             _mode = "partial-aspect" if _aspect_partial else "partial"
         _vh = entry.get("_vggt_h")
         if _vh and hh > 0:
-            _r_v = float(np.clip(_vh / (2.0 * hh), 0.6, 1.6))
+            _ts = typical_size_m(entry.get("phrase", ""))
+            _r_v, _vmode, _note = _reconcile_vggt_height(
+                float(_vh), 2.0 * hh, _ts[2] if _ts else None, ratio_clamped)
             print(f"    [silhouette] VGGT height {_vh:.2f} m vs ours {2*hh:.2f} m → ×{_r_v:.2f} "
-                  f"(instead of the depth-sensitive 2-D fit ×{ratio_clamped:.2f})")
+                  f"({_note}; 2-D fit ×{ratio_clamped:.2f})")
             ratio_clamped = _r_v
-            _mode = "vggt-height"
+            _mode = _vmode
         new_scale = scale * ratio_clamped
         print(f"    [silhouette] proj={proj_w:.1f}×{proj_h:.1f}px  "
               f"mask={mask_w:.1f}×{mask_h:.1f}px  w_r={w_ratio:.2f} h_r={h_ratio:.2f} "
