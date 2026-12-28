@@ -39,6 +39,7 @@ import requests
 from PIL import Image
 
 from Qwen.image_edit_adapter import edit_image as _edit_image
+from Qwen.image_edit_adapter import _resolve_backend as _img_edit_backend
 
 EDIT_API_URL = "http://localhost:8000/generate"   # legacy; routed via adapter
 VLM_API_URL  = "http://localhost:8080/v1/chat/completions"
@@ -1361,9 +1362,9 @@ def run(output_dir: str | Path,
     else:
         _wanted = None
 
-    for seg in segments:
-        if _wanted is not None and int(seg.get("index", -1)) not in _wanted:
-            continue
+    def _inpaint_one(seg: dict) -> None:
+        """Inpaint one segment.  Segments do not depend on each other, so several
+        can run at once (object_placement._parallel, SCENEWEAVE_VLM_PARALLEL)."""
         # When targeting specific indices with --force, drop the existing
         # inpaint so it actually regenerates rather than reusing.
         if force:
@@ -1409,7 +1410,7 @@ def run(output_dir: str | Path,
             if not _vlm_is_indoor_object(seg_dir / crop_file, obj_type):
                 print(f"  [indoor-check] not an indoor object — skipping")
                 seg["skipped_reason"] = "not_indoor"
-                continue
+                return
 
         out_name = f"inpaint_{idx:02d}_{obj_type}.png"
         out_path = inpaint_dir / out_name
@@ -1417,7 +1418,7 @@ def run(output_dir: str | Path,
         if out_path.exists():
             print(f"  reusing existing {out_name}")
             seg["inpaint_file"] = out_name
-            continue
+            return
 
         # Items resting on it that the decoration stage places separately:
         # greyed out of its edit reference (see _build_hybrid_ref).
@@ -1452,7 +1453,7 @@ def run(output_dir: str | Path,
                                        exclude_mask=resting_mask(resting))
             if canvas is None:
                 print("  no reference found — skipping.")
-                continue
+                return
             if masked_canvas is None:
                 masked_canvas = canvas
 
@@ -1471,7 +1472,7 @@ def run(output_dir: str | Path,
 
         if result is None:
             print("  edit failed — skipping.")
-            continue
+            return
 
         # Flat floor coverings: enforce a clear grey border so the
         # downstream SAM re-segmentation pass can tell where the object ends.
@@ -1483,6 +1484,14 @@ def run(output_dir: str | Path,
         result.save(out_path)
         seg["inpaint_file"] = out_name
         print(f"  saved → {out_path}")
+
+    # The local Qwen edit server runs one request at a time (more would only
+    # queue toward the client's timeout): segments run together only against
+    # the remote Gemini API.
+    from object_placement._parallel import ordered_map
+    ordered_map(_inpaint_one, [s for s in segments
+                               if _wanted is None or int(s.get("index", -1)) in _wanted],
+                n_workers=None if _img_edit_backend() == "gemini" else 1)
 
     # ── Heavily-occluded side table / nightstand → borrow its bed-flanking pair ──
     # A nightstand mostly hidden behind the bed inpaints as a degenerate top-slab

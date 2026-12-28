@@ -25,9 +25,13 @@ import os
 
 import argparse
 import base64
+import hashlib
 import io
 import json
 import re
+import stat
+import threading
+from collections import OrderedDict
 from pathlib import Path
 
 import numpy as np
@@ -9194,6 +9198,265 @@ def _load_camera(output_dir: Path) -> dict | None:
 NEAR_CLIP = 0.01
 
 
+def _deco_camera(camera: dict, W: int, H: int) -> tuple:
+    """Projection parameters _render_scene_glb uses for a W x H image."""
+    from object_placement.wall_mounted.wall_mounted_object_placement import _camera_axes
+    cam_pos  = np.array(camera["position_m"], dtype=np.float64)
+    look_at  = np.array(camera["look_at_m"],  dtype=np.float64)
+    up_world = np.array(camera.get("up", [0, 1, 0]), dtype=np.float64)
+    right_v, up_c_v, fwd_v = _camera_axes(cam_pos, look_at, up_world)
+    hfov = float(camera["hfov_deg"])
+    fx   = W / (2.0 * np.tan(np.radians(hfov / 2.0)))
+    cx, cy = W / 2.0, H / 2.0
+    return cam_pos, right_v, up_c_v, fwd_v, fx, cx, cy
+
+
+def _deco_rasterize(buf: np.ndarray, zbuf: np.ndarray, verts: np.ndarray,
+                    faces: np.ndarray, vert_colors: np.ndarray, cam: tuple) -> None:
+    """Rasterize one decoration's triangles into buf / zbuf (in place), in face order."""
+    from object_placement.wall_mounted.wall_mounted_object_placement import _project_vertex
+    from object_placement.wall_mounted.placements.fill_openings import _rasterize_vc_tri
+    cam_pos, right_v, up_c_v, fwd_v, fx, cx, cy = cam
+    proj = [_project_vertex(v, cam_pos, right_v, up_c_v, fwd_v, fx, cx, cy)
+            for v in verts]
+    for fi in range(len(faces)):
+        i0, i1, i2 = int(faces[fi,0]), int(faces[fi,1]), int(faces[fi,2])
+        px0,py0,zc0 = proj[i0]; px1,py1,zc1 = proj[i1]; px2,py2,zc2 = proj[i2]
+        if zc0 <= NEAR_CLIP or zc1 <= NEAR_CLIP or zc2 <= NEAR_CLIP:
+            continue
+        pts = np.array([[px0,py0,zc0],[px1,py1,zc1],[px2,py2,zc2]], dtype=np.float32)
+        col = np.array([vert_colors[i0],vert_colors[i1],vert_colors[i2]], dtype=np.uint8)
+        _rasterize_vc_tri(buf, zbuf, pts, col)
+
+
+def _deco_world_mesh(p: dict, inpaint_dir: "Path | None"):
+    """One placed decoration as _render_scene_glb draws it: world-space vertices,
+    faces, shaded vertex colours and position.  None when its GLB is missing or
+    does not load."""
+    import trimesh
+    from object_placement.wall_mounted.placements.fill_openings import _get_vertex_colors
+
+    glb_path = Path(p.get("glb_path", ""))
+    if not glb_path.exists():
+        return None
+    try:
+        sc = trimesh.load(str(glb_path), force="scene")
+        if isinstance(sc, trimesh.Scene):
+            meshes = sc.dump()  # applies node transforms; UV still intact per sub-mesh
+        else:
+            meshes = [sc]
+        # Extract vertex colors from each sub-mesh BEFORE concatenation loses UV/texture info
+        _per_vc = [_get_vertex_colors(m, glb_path=glb_path) for m in meshes]
+        _pre_vc = np.concatenate(_per_vc, axis=0) if len(_per_vc) > 1 else _per_vc[0]
+        mesh = trimesh.util.concatenate(meshes) if len(meshes) > 1 else meshes[0]
+    except Exception as e:
+        print(f"  [render] decoration GLB load failed {glb_path.name}: {e}")
+        return None
+
+    scale = float(p["scale"][0])
+    # scale_xyz: per-axis non-uniform scale (X=width, Y=height, Z=depth in GLB space).
+    # Falls back to uniform scale if not set.
+    _sxyz = p.get("scale_xyz")
+    scale_xyz = np.array(_sxyz, dtype=np.float64) if _sxyz else np.array([scale, scale, scale])
+    R     = np.array(p["rotation_3x3"], dtype=np.float64)
+    pos   = np.array(p["position_m"],   dtype=np.float64)
+
+    # Centre, scale, rotate, translate into world space
+    bounds = mesh.bounds
+    centre = (bounds[0] + bounds[1]) / 2.0
+    verts  = (mesh.vertices.astype(np.float64) - centre) * scale_xyz
+    # De-tilt: level the mesh so it rests flat (for on_surface objects)
+    placement_type = p.get("placement_type", "on_surface")
+    if placement_type == "on_surface":
+        verts = _dec_level_base(verts)
+    # Rotate (yaw placement rotation), then anchor bottom at pos Y
+    verts  = verts @ R.T
+    base_y = float(verts[:, 1].min())
+    verts[:, 1] -= base_y
+    verts  += pos
+
+    # Try inpaint PNG as primary color source (richer than generated UV textures).
+    # Fall back to pre-concatenation vertex colors if inpaint unavailable/dark.
+    #
+    # Previous version iterated sub-meshes and compared a single sub-mesh's
+    # UV count to the CONCATENATED total vertex count, so multi-sub-mesh
+    # GLBs always silently failed the `len(_sampled) == len(vc)` check and
+    # fell back to grey _pre_vc — which is why whole decorations rendered
+    # untextured.  Now we sample UVs from every sub-mesh and concatenate.
+    vc = _pre_vc
+    # Prefer the mesh's OWN baseColorTexture over sampling the inpaint PNG
+    # through UVs.  The inpaint-via-UV path assumes UVs map to the 2D image —
+    # true for vertex-color / plane meshes, but Hunyuan meshes carry an
+    # ATLAS UV baseColorTexture, so sampling the inpaint through atlas UVs
+    # scrambles it into a flat average (a textured plant → muddy green).
+    # _pre_vc (=_get_vertex_colors) already samples the real texture, so only
+    # fall back to the inpaint when the mesh has no texture of its own.
+    _sub_list0 = meshes if isinstance(meshes, list) else [mesh]
+    _has_own_texture = False
+    for _sm in _sub_list0:
+        _mat0 = getattr(getattr(_sm, "visual", None), "material", None)
+        if _mat0 is not None and (
+            getattr(_mat0, "baseColorTexture", None) is not None
+            or getattr(_mat0, "image", None) is not None
+        ):
+            _has_own_texture = True
+            break
+    _inpaint_fname = p.get("inpaint_file")
+    if _inpaint_fname and not _has_own_texture:
+        _inpaint_path = inpaint_dir / _inpaint_fname
+        if _inpaint_path.exists():
+            try:
+                _bright = np.array(Image.open(str(_inpaint_path)).convert("RGB"),
+                                   dtype=np.uint8)
+                if _bright.mean() > 50:
+                    _sub_list = meshes if isinstance(meshes, list) else [mesh]
+                    _ih, _iw = _bright.shape[:2]
+                    _per_sub_sampled: list = []
+                    _all_ok = True
+                    for _sm in _sub_list:
+                        _vis = _sm.visual
+                        _uv = getattr(_vis, "uv", None)
+                        if _uv is None:
+                            _all_ok = False
+                            break
+                        _uv_arr = np.asarray(_uv)
+                        if _uv_arr.shape[0] != len(_sm.vertices):
+                            _all_ok = False
+                            break
+                        _u_px = np.clip((_uv_arr[:, 0] * (_iw - 1)).astype(int), 0, _iw - 1)
+                        _v_px = np.clip(((1.0 - _uv_arr[:, 1]) * (_ih - 1)).astype(int), 0, _ih - 1)
+                        _per_sub_sampled.append(_bright[_v_px, _u_px, :3].astype(np.uint8))
+                    if _all_ok and _per_sub_sampled:
+                        _cat = np.concatenate(_per_sub_sampled, axis=0) \
+                            if len(_per_sub_sampled) > 1 else _per_sub_sampled[0]
+                        if len(_cat) == len(vc):
+                            vc = _cat
+            except Exception:
+                pass
+
+    # ── Lambertian shading ──────────────────────────────────────────────
+    # Furniture is rendered with FLAT texture colors (no shading modulation,
+    # since the reference inpaint already has photographic lighting baked
+    # in).  Previously decorations applied strong Lambertian with ambient=
+    # 0.35 and two directional terms summing to 0.70 — so decorations were
+    # 35-105% of texture brightness, i.e. 15-65% darker than furniture on
+    # average.  That's the main reason decorations "looked grey" next to
+    # furniture even when their inpaint textures sampled correctly.
+    #
+    # Match furniture's flat-lit look: ambient=0.85, tiny directional term
+    # just to keep a whisper of 3D depth on normals facing away from the
+    # key light.  Max brightness is now 1.0, min is 0.85 (was 0.35).
+    try:
+        raw_normals = mesh.vertex_normals.astype(np.float64)
+        normals_world = (raw_normals @ R.T)
+        nlen = np.linalg.norm(normals_world, axis=1, keepdims=True)
+        nlen = np.where(nlen < 1e-8, 1.0, nlen)
+        normals_world /= nlen
+        _key  = np.array([0.6,  1.2,  0.8], dtype=np.float64)
+        _fill = np.array([-0.3, 0.4, -0.4], dtype=np.float64)
+        _key  /= np.linalg.norm(_key)
+        _fill /= np.linalg.norm(_fill)
+        L = np.clip(0.85
+                    + 0.10 * np.clip(normals_world @ _key,  0, 1)
+                    + 0.05 * np.clip(normals_world @ _fill, 0, 1),
+                    0.0, 1.0)[:, None]
+        vc = np.clip(vc.astype(np.float64) * L, 0, 255).astype(np.uint8)
+    except Exception:
+        pass
+
+    return verts, mesh.faces, vc, pos
+
+
+# ── Per-decoration layer cache ───────────────────────────────────────────────
+# Placement renders the scene again for every candidate pose it tries, and each
+# render used to rasterize every decoration placed so far, triangle by triangle,
+# in Python: 40-90 s per render once a few dozen items are down, which made up
+# most of a crowded scene's place_decorations time.  A decoration's own pixels
+# depend only on its placement, the camera, the image size and its GLB / inpaint
+# files, so each one is rasterized once into a sparse layer (pixel, depth,
+# colour) and the layers are depth-composited in placement order.  That gives
+# the same image as rasterizing everything (same triangles in the same order,
+# same strict depth test); only decorations whose placement changed are
+# rasterized again.  SCENEWEAVE_DECO_RENDER_CACHE=0 turns it off;
+# SCENEWEAVE_DECO_RENDER_CACHE_MB caps its memory (default 2048).
+_DECO_LAYERS: "OrderedDict[str, tuple | None]" = OrderedDict()
+_DECO_LAYERS_BYTES = [0]
+_DECO_LAYERS_LOCK = threading.Lock()
+_FILE_SHA1: dict[tuple, str] = {}
+
+
+def _file_sha1(path: Path) -> str:
+    """Content hash of a file (memoised on path, mtime and size); '-' if absent."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return "-"
+    if not stat.S_ISREG(st.st_mode):
+        return "-"
+    k = (str(path), st.st_mtime_ns, st.st_size)
+    h = _FILE_SHA1.get(k)
+    if h is None:
+        h = hashlib.sha1(Path(path).read_bytes()).hexdigest()
+        _FILE_SHA1[k] = h
+    return h
+
+
+def _json_default(o):
+    if isinstance(o, np.ndarray):
+        return o.tolist()
+    if isinstance(o, np.generic):
+        return o.item()
+    return str(o)
+
+
+def _layer_nbytes(layer) -> int:
+    return 0 if layer is None else layer[0].nbytes + layer[1].nbytes + layer[2].nbytes
+
+
+def _deco_layer(p: dict, camera: dict, cam: tuple, W: int, H: int,
+                inpaint_dir: "Path | None") -> tuple:
+    """(layer, rasterized_now) for one placed decoration.  layer is None when the
+    decoration draws nothing (GLB missing or unloadable), else (flat pixel index,
+    depth, colour, position, mean colour) of the pixels it covers when drawn alone."""
+    _inp = p.get("inpaint_file")
+    try:
+        key = hashlib.sha1(json.dumps({
+            "p": p, "camera": camera, "W": W, "H": H,
+            "inpaint_dir": str(inpaint_dir),
+            "glb": _file_sha1(Path(p.get("glb_path", ""))),
+            "inpaint": (_file_sha1(inpaint_dir / _inp)
+                        if (_inp and inpaint_dir is not None) else "-"),
+        }, sort_keys=True, default=_json_default).encode()).hexdigest()
+    except Exception:
+        key = None                      # unhashable placement: rasterize, do not store
+    if key is not None:
+        with _DECO_LAYERS_LOCK:
+            if key in _DECO_LAYERS:
+                _DECO_LAYERS.move_to_end(key)
+                return _DECO_LAYERS[key], False
+    m = _deco_world_mesh(p, inpaint_dir)
+    if m is None:
+        layer = None
+    else:
+        verts, faces, vc, pos = m
+        lbuf = np.zeros((H, W, 3), dtype=np.uint8)
+        lz = np.full((H, W), np.inf, dtype=np.float32)
+        _deco_rasterize(lbuf, lz, verts, faces, vc, cam)
+        idx = np.flatnonzero(lz < np.inf)
+        mean_c = vc.mean(axis=0).astype(int) if vc.ndim == 2 else vc
+        layer = (idx, lz.reshape(-1)[idx], lbuf.reshape(-1, 3)[idx], pos, mean_c)
+    if key is not None:
+        cap = float(os.environ.get("SCENEWEAVE_DECO_RENDER_CACHE_MB", "2048")) * 2 ** 20
+        with _DECO_LAYERS_LOCK:
+            if key not in _DECO_LAYERS:
+                _DECO_LAYERS[key] = layer
+                _DECO_LAYERS_BYTES[0] += _layer_nbytes(layer)
+            while _DECO_LAYERS_BYTES[0] > cap and len(_DECO_LAYERS) > 1:
+                _, old = _DECO_LAYERS.popitem(last=False)
+                _DECO_LAYERS_BYTES[0] -= _layer_nbytes(old)
+    return layer, True
+
+
 def _render_scene_glb(
     decoration_placements: list[dict],
     camera: dict,
@@ -9206,199 +9469,57 @@ def _render_scene_glb(
 
     The base image already has furniture at correct pixel positions.
     We project only decoration meshes (with their position/rotation/scale)
-    on top using a fresh z-buffer so decorations composite correctly.
-    Saves to dst — furniture folder is never touched.
+    on top, depth-tested against the furniture z-buffer and the decorations
+    drawn before them.  Saves to dst — furniture folder is never touched.
     """
-    import trimesh
-    from object_placement.wall_mounted.wall_mounted_object_placement import (
-        _camera_axes, _project_vertex,
-    )
-    from object_placement.wall_mounted.placements.fill_openings import (
-        _get_vertex_colors, _rasterize_vc_tri,
-    )
-
     W, H = base_img.size
     buf  = np.array(base_img, dtype=np.uint8).copy()
     # Use pre-computed furniture z-buffer if provided, else start empty
     zbuf = furn_zbuf.copy() if furn_zbuf is not None else np.full((H, W), np.inf, dtype=np.float32)
+    cam = _deco_camera(camera, W, H)
 
-    cam_pos  = np.array(camera["position_m"], dtype=np.float64)
-    look_at  = np.array(camera["look_at_m"],  dtype=np.float64)
-    up_world = np.array(camera.get("up", [0, 1, 0]), dtype=np.float64)
-    right_v, up_c_v, fwd_v = _camera_axes(cam_pos, look_at, up_world)
-    hfov = float(camera["hfov_deg"])
-    fx   = W / (2.0 * np.tan(np.radians(hfov / 2.0)))
-    cx, cy = W / 2.0, H / 2.0
-
-    def _project_mesh(verts: np.ndarray, faces: np.ndarray,
-                      vert_colors: np.ndarray,
-                      zbuf_override: "np.ndarray | None" = None,
-                      face_colors: "np.ndarray | None" = None) -> None:
-        """Rasterize triangles. If face_colors (F,3) uint8 is provided, use flat
-        shading (same color all 3 vertices) to avoid UV-seam interpolation noise."""
-        _zbuf = zbuf_override if zbuf_override is not None else zbuf
-        proj = [_project_vertex(v, cam_pos, right_v, up_c_v, fwd_v, fx, cx, cy)
-                for v in verts]
-        for fi in range(len(faces)):
-            i0, i1, i2 = int(faces[fi,0]), int(faces[fi,1]), int(faces[fi,2])
-            px0,py0,zc0 = proj[i0]; px1,py1,zc1 = proj[i1]; px2,py2,zc2 = proj[i2]
-            if zc0 <= NEAR_CLIP or zc1 <= NEAR_CLIP or zc2 <= NEAR_CLIP:
-                continue
-            pts = np.array([[px0,py0,zc0],[px1,py1,zc1],[px2,py2,zc2]], dtype=np.float32)
-            if face_colors is not None:
-                fc = face_colors[fi]
-                col = np.array([fc, fc, fc], dtype=np.uint8)
-            else:
-                col = np.array([vert_colors[i0],vert_colors[i1],vert_colors[i2]], dtype=np.uint8)
-            _rasterize_vc_tri(buf, _zbuf, pts, col)
+    # ── Z-buffer strategy ───────────────────────────────────────────────
+    # Always depth-test against the FURNITURE z-buffer so a decoration is
+    # occluded by furniture genuinely in front of it (e.g. a bowl on a side
+    # table BEHIND the sofa must be hidden by the sofa — not painted on top
+    # like a sticker).  Earlier this forced on_surface/against_back items to a
+    # fresh empty buffer (drawn always-on-top) — useful only as a debug aid;
+    # the real render must reflect actual depth.
+    cached = os.environ.get("SCENEWEAVE_DECO_RENDER_CACHE", "1") != "0" \
+        and buf.ndim == 3 and buf.shape[2] == 3
+    if cached:
+        zf, bf = zbuf.reshape(-1), buf.reshape(-1, 3)     # views: writes land in zbuf / buf
+        cached = zf.base is zbuf and bf.base is buf
+    n_new = 0
 
     # ── Decoration objects (apply position/rotation/scale) ───────────────
     for p in decoration_placements:
-        glb_path = Path(p.get("glb_path", ""))
-        if not glb_path.exists():
-            continue
-        try:
-            sc = trimesh.load(str(glb_path), force="scene")
-            if isinstance(sc, trimesh.Scene):
-                meshes = sc.dump()  # applies node transforms; UV still intact per sub-mesh
-            else:
-                meshes = [sc]
-            # Extract vertex colors from each sub-mesh BEFORE concatenation loses UV/texture info
-            _per_vc = [_get_vertex_colors(m, glb_path=glb_path) for m in meshes]
-            _pre_vc = np.concatenate(_per_vc, axis=0) if len(_per_vc) > 1 else _per_vc[0]
-            mesh = trimesh.util.concatenate(meshes) if len(meshes) > 1 else meshes[0]
-        except Exception as e:
-            print(f"  [render] decoration GLB load failed {glb_path.name}: {e}")
-            continue
-
-        scale = float(p["scale"][0])
-        # scale_xyz: per-axis non-uniform scale (X=width, Y=height, Z=depth in GLB space).
-        # Falls back to uniform scale if not set.
-        _sxyz = p.get("scale_xyz")
-        scale_xyz = np.array(_sxyz, dtype=np.float64) if _sxyz else np.array([scale, scale, scale])
-        R     = np.array(p["rotation_3x3"], dtype=np.float64)
-        pos   = np.array(p["position_m"],   dtype=np.float64)
-
-        # Centre, scale, rotate, translate into world space
-        bounds = mesh.bounds
-        centre = (bounds[0] + bounds[1]) / 2.0
-        verts  = (mesh.vertices.astype(np.float64) - centre) * scale_xyz
-        # De-tilt: level the mesh so it rests flat (for on_surface objects)
-        placement_type = p.get("placement_type", "on_surface")
-        if placement_type == "on_surface":
-            verts = _dec_level_base(verts)
-        # Rotate (yaw placement rotation), then anchor bottom at pos Y
-        verts  = verts @ R.T
-        base_y = float(verts[:, 1].min())
-        verts[:, 1] -= base_y
-        verts  += pos
-
-        # Try inpaint PNG as primary color source (richer than generated UV textures).
-        # Fall back to pre-concatenation vertex colors if inpaint unavailable/dark.
-        #
-        # Previous version iterated sub-meshes and compared a single sub-mesh's
-        # UV count to the CONCATENATED total vertex count, so multi-sub-mesh
-        # GLBs always silently failed the `len(_sampled) == len(vc)` check and
-        # fell back to grey _pre_vc — which is why whole decorations rendered
-        # untextured.  Now we sample UVs from every sub-mesh and concatenate.
-        vc = _pre_vc
-        # Prefer the mesh's OWN baseColorTexture over sampling the inpaint PNG
-        # through UVs.  The inpaint-via-UV path assumes UVs map to the 2D image —
-        # true for vertex-color / plane meshes, but Hunyuan meshes carry an
-        # ATLAS UV baseColorTexture, so sampling the inpaint through atlas UVs
-        # scrambles it into a flat average (a textured plant → muddy green).
-        # _pre_vc (=_get_vertex_colors) already samples the real texture, so only
-        # fall back to the inpaint when the mesh has no texture of its own.
-        _sub_list0 = meshes if isinstance(meshes, list) else [mesh]
-        _has_own_texture = False
-        for _sm in _sub_list0:
-            _mat0 = getattr(getattr(_sm, "visual", None), "material", None)
-            if _mat0 is not None and (
-                getattr(_mat0, "baseColorTexture", None) is not None
-                or getattr(_mat0, "image", None) is not None
-            ):
-                _has_own_texture = True
-                break
-        _inpaint_fname = p.get("inpaint_file")
-        if _inpaint_fname and not _has_own_texture:
-            _inpaint_path = inpaint_dir / _inpaint_fname
-            if _inpaint_path.exists():
-                try:
-                    _bright = np.array(Image.open(str(_inpaint_path)).convert("RGB"),
-                                       dtype=np.uint8)
-                    if _bright.mean() > 50:
-                        _sub_list = meshes if isinstance(meshes, list) else [mesh]
-                        _ih, _iw = _bright.shape[:2]
-                        _per_sub_sampled: list = []
-                        _all_ok = True
-                        for _sm in _sub_list:
-                            _vis = _sm.visual
-                            _uv = getattr(_vis, "uv", None)
-                            if _uv is None:
-                                _all_ok = False
-                                break
-                            _uv_arr = np.asarray(_uv)
-                            if _uv_arr.shape[0] != len(_sm.vertices):
-                                _all_ok = False
-                                break
-                            _u_px = np.clip((_uv_arr[:, 0] * (_iw - 1)).astype(int), 0, _iw - 1)
-                            _v_px = np.clip(((1.0 - _uv_arr[:, 1]) * (_ih - 1)).astype(int), 0, _ih - 1)
-                            _per_sub_sampled.append(_bright[_v_px, _u_px, :3].astype(np.uint8))
-                        if _all_ok and _per_sub_sampled:
-                            _cat = np.concatenate(_per_sub_sampled, axis=0) \
-                                if len(_per_sub_sampled) > 1 else _per_sub_sampled[0]
-                            if len(_cat) == len(vc):
-                                vc = _cat
-                except Exception:
-                    pass
-
-        # ── Lambertian shading ──────────────────────────────────────────────
-        # Furniture is rendered with FLAT texture colors (no shading modulation,
-        # since the reference inpaint already has photographic lighting baked
-        # in).  Previously decorations applied strong Lambertian with ambient=
-        # 0.35 and two directional terms summing to 0.70 — so decorations were
-        # 35-105% of texture brightness, i.e. 15-65% darker than furniture on
-        # average.  That's the main reason decorations "looked grey" next to
-        # furniture even when their inpaint textures sampled correctly.
-        #
-        # Match furniture's flat-lit look: ambient=0.85, tiny directional term
-        # just to keep a whisper of 3D depth on normals facing away from the
-        # key light.  Max brightness is now 1.0, min is 0.85 (was 0.35).
-        try:
-            raw_normals = mesh.vertex_normals.astype(np.float64)
-            normals_world = (raw_normals @ R.T)
-            nlen = np.linalg.norm(normals_world, axis=1, keepdims=True)
-            nlen = np.where(nlen < 1e-8, 1.0, nlen)
-            normals_world /= nlen
-            _key  = np.array([0.6,  1.2,  0.8], dtype=np.float64)
-            _fill = np.array([-0.3, 0.4, -0.4], dtype=np.float64)
-            _key  /= np.linalg.norm(_key)
-            _fill /= np.linalg.norm(_fill)
-            L = np.clip(0.85
-                        + 0.10 * np.clip(normals_world @ _key,  0, 1)
-                        + 0.05 * np.clip(normals_world @ _fill, 0, 1),
-                        0.0, 1.0)[:, None]
-            vc = np.clip(vc.astype(np.float64) * L, 0, 255).astype(np.uint8)
-        except Exception:
-            pass
-
-        # ── Z-buffer strategy ───────────────────────────────────────────────
-        # Always depth-test against the FURNITURE z-buffer so a decoration is
-        # occluded by furniture genuinely in front of it (e.g. a bowl on a side
-        # table BEHIND the sofa must be hidden by the sofa — not painted on top
-        # like a sticker).  Earlier this forced on_surface/against_back items to a
-        # fresh empty buffer (drawn always-on-top) — useful only as a debug aid;
-        # the real render must reflect actual depth.
-        dec_zbuf = zbuf.copy()
-
-        _project_mesh(verts, mesh.faces, vc, zbuf_override=dec_zbuf)
-        np.minimum(zbuf, dec_zbuf, out=zbuf)
-        mean_c = vc.mean(axis=0).astype(int) if vc.ndim == 2 else vc
+        if cached:
+            layer, fresh = _deco_layer(p, camera, cam, W, H, inpaint_dir)
+            n_new += int(fresh)
+            if layer is None:
+                continue
+            idx, z, col, pos, mean_c = layer
+            vis = z < zf[idx]
+            zf[idx[vis]] = z[vis]
+            bf[idx[vis]] = col[vis]
+        else:
+            m = _deco_world_mesh(p, inpaint_dir)
+            if m is None:
+                continue
+            verts, faces, vc, pos = m
+            dec_zbuf = zbuf.copy()
+            _deco_rasterize(buf, dec_zbuf, verts, faces, vc, cam)
+            np.minimum(zbuf, dec_zbuf, out=zbuf)
+            mean_c = vc.mean(axis=0).astype(int) if vc.ndim == 2 else vc
         print(f"  [render] decoration '{p.get('phrase')}' projected  "
               f"pos={np.round(pos,2).tolist()}  mean_color={mean_c.tolist()}")
 
     dst.parent.mkdir(parents=True, exist_ok=True)
     Image.fromarray(buf).save(str(dst))
+    if cached and decoration_placements:
+        print(f"  [render] decoration layers: {len(decoration_placements) - n_new} reused, "
+              f"{n_new} rasterized")
     print(f"  [render] saved → {dst.name}")
 
 
@@ -9549,6 +9670,9 @@ def _nudge_render_crop(photo_crop, scale, item_box, size):
     return (x0, y0, x1, y1)
 
 
+_NUDGE_MAX_MOVES = 12      # default for SCENEWEAVE_DECO_NUDGE_MAX_MOVES
+
+
 def _deco_nudge_loop(out_dir, placements, placements_dir, inpaint_dir, camera,
                      ref_photo, furn_map, furn_box_px_by_idx, seg_box_by_idx) -> None:
     """Let the VLM pull each on-surface decoration toward / away from
@@ -9556,11 +9680,18 @@ def _deco_nudge_loop(out_dir, placements, placements_dir, inpaint_dir, camera,
     Runs after the geometric placement and the slot refine.  No pass cap: an item
     stops when the VLM says it matches or when its moves stop having an effect;
     each direction reversal halves its step, so it cannot oscillate forever.
-    SCENEWEAVE_DECO_NUDGE=0 turns it off."""
+    Halving needs a reversal, though: an item the VLM keeps sending past the edge
+    of the top (always "right") is clamped back each time and can keep sliding
+    along the edge (a game controller ran 240+ passes).  So an item also stops
+    after SCENEWEAVE_DECO_NUDGE_MAX_MOVES moves (default 12, 0 = no cap); an item
+    that settles in fewer moves is placed exactly as before.
+    SCENEWEAVE_DECO_NUDGE=0 turns the loop off."""
     if os.environ.get("SCENEWEAVE_DECO_NUDGE", "1") == "0" or ref_photo is None:
         return
     from PIL import ImageDraw as _IDraw
     RW, RH = ref_photo.size
+    max_moves = int(os.environ.get("SCENEWEAVE_DECO_NUDGE_MAX_MOVES", str(_NUDGE_MAX_MOVES)))
+    moves: dict = {}                   # id(entry) -> moves made so far
     state: dict = {}
     k = 0
     while True:
@@ -9570,16 +9701,22 @@ def _deco_nudge_loop(out_dir, placements, placements_dir, inpaint_dir, camera,
         proj, cam_r, cam_f = _cam_project_fn(camera, rimg.width, rimg.height)
         sx, sy = rimg.width / RW, rimg.height / RH
         moved = 0
+        # Each item's question depends only on this pass's render and the item's
+        # own position, so all questions are built first and sent together
+        # (object_placement._parallel).  The answers are then taken in placement
+        # order with the same checks as asking one by one, so the moves are the
+        # same; the question of an item that an earlier one finishes goes unused.
+        asks = []
         for e in placements:
             if e.get("placement_type", "on_surface") != "on_surface" or e.get("_pos_locked"):
                 continue
-            si = int(e.get("seg_index", -1)); st = state.setdefault(si, {"f": 1.0, "last": {}, "done": False})
-            if st["done"]:
+            si = int(e.get("seg_index", -1))
+            if state.get(si, {}).get("done"):
                 continue
             furn = furn_map.get(e.get("furniture_index")); fbox = furn_box_px_by_idx.get(e.get("furniture_index"))
             dbox = seg_box_by_idx.get(si)
             if furn is None or fbox is None or dbox is None:
-                st["done"] = True; continue
+                asks.append((e, si, None)); continue
             # crop around the furniture (photo coords), with margin
             fw, fh_ = fbox[2] - fbox[0], fbox[3] - fbox[1]
             cb = [max(0, fbox[0] - 0.25 * fw), max(0, min(fbox[1], dbox[1]) - 0.25 * fh_),
@@ -9593,23 +9730,32 @@ def _deco_nudge_loop(out_dir, placements, placements_dir, inpaint_dir, camera,
             pts = [proj(pos + R @ np.array([a * hw, b, c * hd])) for a in (-1, 1) for b in (0, hh) for c in (-1, 1)]
             pts = [q for q in pts if q is not None]
             if not pts:
-                st["done"] = True; continue
+                asks.append((e, si, None)); continue
             xs, ys = [q[0] for q in pts], [q[1] for q in pts]
             rr = rimg.copy(); _IDraw.Draw(rr).rectangle([min(xs), min(ys), max(xs), max(ys)], outline=(255, 0, 0), width=4)
             rr = rr.crop(_nudge_render_crop(cb, (sx, sy), (min(xs), min(ys), max(xs), max(ys)),
                                             rimg.size))
             phrase = e.get("phrase", "object"); ftype = furn.get("type", "furniture")
+            asks.append((e, si, (furn, pos, hw, hh, hd, rr, phrase, ftype, [
+                {"type": "text", "text": _NUDGE_PROMPT.format(phrase=phrase, furn_type=ftype)},
+                {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{_encode_pil(ph)}"}},
+                {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{_encode_pil(rr)}"}}])))
+        from object_placement._parallel import ordered_map
+        answers = ordered_map(
+            lambda a: None if a[2] is None else _vlm_call_json(a[2][-1], max_tokens=250), asks)
+        for (e, si, q), res in zip(asks, answers):
+            st = state.setdefault(si, {"f": 1.0, "last": {}, "done": False})
+            if st["done"]:
+                continue
+            if q is None:
+                st["done"] = True; continue
+            furn, pos, hw, hh, hd, rr, phrase, ftype, _content = q
             # A move that changed nothing visible would be asked about again with
             # the same images: stop instead of looping blind.
             if st.get("prev_rr") is not None and _renders_look_same(st["prev_rr"], rr):
                 print(f"    [nudge] '{phrase}': last move changed nothing visible — stopping")
                 st["done"] = True; continue
             st["prev_rr"] = rr
-            res = _vlm_call_json([
-                {"type": "text", "text": _NUDGE_PROMPT.format(phrase=phrase, furn_type=ftype)},
-                {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{_encode_pil(ph)}"}},
-                {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{_encode_pil(rr)}"}}],
-                max_tokens=250)
             if not res or res.get("correct"):
                 print(f"    [nudge] '{phrase}' on {ftype}: matches"
                       + (f" — {str(res.get('reasoning',''))[:70]}" if res else " (no answer)"))
@@ -9651,6 +9797,10 @@ def _deco_nudge_loop(out_dir, placements, placements_dir, inpaint_dir, camera,
                 st["done"] = True; continue
             if float(np.linalg.norm(new - pos)) < 0.01:
                 print(f"    [nudge] '{phrase}': at the edge of the top — stopping"); st["done"] = True; continue
+            if max_moves > 0 and moves.get(id(e), 0) >= max_moves:
+                print(f"    [nudge] '{phrase}': moved {max_moves} times without settling — stopping")
+                st["done"] = True; continue
+            moves[id(e)] = moves.get(id(e), 0) + 1
             e["position_m"] = new.tolist(); moved += 1
             print(f"    [nudge] '{phrase}' on {ftype}: {res.get('depth')}/{res.get('side')} "
                   f"{res.get('amount')} → moved {step*100:.0f} cm. {str(res.get('reasoning',''))[:70]}")

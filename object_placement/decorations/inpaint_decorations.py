@@ -39,6 +39,7 @@ _DECOR_PRESERVE = os.environ.get("SCENEWEAVE_DECOR_PRESERVE", "1").lower() \
     not in ("0", "false", "no", "")
 
 from Qwen.image_edit_adapter import edit_image as _edit_image
+from Qwen.image_edit_adapter import _resolve_backend as _img_edit_backend
 
 EDIT_API_URL = "http://localhost:8000/generate"   # legacy; routed via adapter
 VLM_API_URL  = "http://localhost:8080/v1/chat/completions"
@@ -624,10 +625,10 @@ def run(output_dir: str | Path, no_vlm: bool = False,
         pass
     scene_labels = sorted({l for l in scene_labels if l})
 
-    for seg in segments:
+    def _inpaint_one(seg: dict) -> None:
+        """Inpaint one segment.  Segments do not depend on each other, so several
+        can run at once (object_placement._parallel, SCENEWEAVE_VLM_PARALLEL)."""
         seg_idx = seg["seg_index"]
-        if indices is not None and seg_idx not in indices:
-            continue
         phrase = seg.get("phrase", "decoration")
         ftype = seg.get("furniture_type", "furniture")
         text_only = seg.get("text_only", False) or bool(seg.get("inpaint_text_driven"))
@@ -657,7 +658,7 @@ def run(output_dir: str | Path, no_vlm: bool = False,
         if out_path.exists():
             print(f"    reusing existing {out_name}")
             seg["inpaint_file"] = out_name
-            continue
+            return
 
         # Load the original photo crop for clarity checking only.
         # The canvas (SAM-segmented object on grey) is used for generation —
@@ -683,7 +684,7 @@ def run(output_dir: str | Path, no_vlm: bool = False,
                       f"(crop_file={seg.get('crop_file')}, "
                       f"canvas_file={seg.get('canvas_file')})")
                 seg["skipped_reason"] = "source_files_missing"
-                continue
+                return
 
         # Always prefer decoration_analysis.json descriptions — they come from
         # careful per-furniture VLM comparison of the reference image and are
@@ -789,7 +790,7 @@ def run(output_dir: str | Path, no_vlm: bool = False,
                         seg["preserved"] = True
                         print(f"    preserved canvas — exact segmented pixels "
                               f"(complete, coverage={cov:.2f}) → {out_path}")
-                        continue
+                        return
                     except Exception as e:
                         print(f"    preserve failed ({e}) — falling back to generation")
                 else:
@@ -921,11 +922,19 @@ def run(output_dir: str | Path, no_vlm: bool = False,
 
         if best_result is None:
             print(f"    all attempts failed — skipping")
-            continue
+            return
 
         best_result.save(out_path)
         seg["inpaint_file"] = out_name
         print(f"    saved → {out_path}")
+
+    # The local Qwen edit server runs one request at a time (more would only
+    # queue toward the client's timeout): segments run together only against
+    # the remote Gemini API.
+    from object_placement._parallel import ordered_map
+    ordered_map(_inpaint_one, [s for s in segments
+                               if indices is None or s["seg_index"] in indices],
+                n_workers=None if _img_edit_backend() == "gemini" else 1)
 
     # Update results
     with open(results_path, "w") as f:
